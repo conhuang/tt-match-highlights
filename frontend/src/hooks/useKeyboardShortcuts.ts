@@ -53,11 +53,13 @@ export function useKeyboardShortcuts({
                     }
                 }
             } else if (key === 'e' || key === 'd') {
+                e.preventDefault();
                 if (video) {
                     const time = parseFloat(video.currentTime.toFixed(2));
                     setPendingStartTime(time);
                 }
             } else if ((key === '1' || key === 'a' || key === '2' || key === 's' || key === '3' || key === 'w') && !e.shiftKey && e.key !== '!' && e.key !== '@' && e.key !== '#') {
+                e.preventDefault();
                 if (pendingStartTime === null) {
                     alert("Please mark the Start Time first using 'E' or 'D'.");
                     return;

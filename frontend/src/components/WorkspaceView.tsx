@@ -62,14 +62,27 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
     const [activeVideoSrc, setActiveVideoSrc] = useState<string>(defaultPreviewUrl);
     const [activePreviewUrl, setActivePreviewUrl] = useState<string | null>(null);
+    const loadedMatchIdRef = useRef<string>(currentMatch.id);
+    const loadedSourceKeyRef = useRef<string>(
+        `${currentMatch.id}:${currentMatch.video_filename || ''}:${selectedResolution}`
+    );
 
     useEffect(() => {
-        if (!activePreviewUrl) {
-            const target = availableResolutions.find(r => r.id === selectedResolution);
-            const nextSrc = target ? target.url : (currentMatch.preview_video_url || currentMatch.video_url || `/api/matches/${currentMatch.id}/preview`);
-            setActiveVideoSrc(nextSrc);
+        const nextSourceKey = `${currentMatch.id}:${currentMatch.video_filename || ''}:${selectedResolution}`;
+
+        if (loadedMatchIdRef.current !== currentMatch.id) {
+            loadedMatchIdRef.current = currentMatch.id;
+            loadedSourceKeyRef.current = nextSourceKey;
+            setActivePreviewUrl(null);
+            setActiveVideoSrc(defaultPreviewUrl);
+            return;
         }
-    }, [currentMatch.id, currentMatch.preview_resolutions, currentMatch.preview_video_url, currentMatch.video_url, selectedResolution, availableResolutions, activePreviewUrl]);
+
+        if (!activePreviewUrl && loadedSourceKeyRef.current !== nextSourceKey) {
+            loadedSourceKeyRef.current = nextSourceKey;
+            setActiveVideoSrc(defaultPreviewUrl);
+        }
+    }, [currentMatch.id, currentMatch.video_filename, selectedResolution, defaultPreviewUrl, activePreviewUrl]);
 
     const handleSelectResolution = (resId: string) => {
         if (resId === selectedResolution) return;
@@ -82,6 +95,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
         const target = availableResolutions.find(r => r.id === resId);
         if (target) {
+            loadedSourceKeyRef.current = `${currentMatch.id}:${currentMatch.video_filename || ''}:${resId}`;
             setActiveVideoSrc(target.url);
         }
     };
@@ -121,6 +135,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             const mergedMatch: Match = {
                 ...result,
                 video_url: result.video_url || currentMatch.video_url,
+                preview_video_url: result.preview_video_url || currentMatch.preview_video_url,
+                preview_resolutions: result.preview_resolutions || currentMatch.preview_resolutions,
                 rendered_video_url: result.rendered_video_url || currentMatch.rendered_video_url
             };
             onMatchUpdated(mergedMatch);
