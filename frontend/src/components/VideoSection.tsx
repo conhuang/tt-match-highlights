@@ -19,6 +19,8 @@ interface VideoSectionProps {
     pendingSeekTime?: number | null;
     wasPlaying?: boolean;
     onSeekRestored?: () => void;
+    onVideoError?: (e: React.SyntheticEvent<HTMLVideoElement>) => void;
+    onVideoCanPlay?: () => void;
 }
 
 export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
@@ -30,7 +32,9 @@ export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
     availableResolutions = [],
     pendingSeekTime,
     wasPlaying,
-    onSeekRestored
+    onSeekRestored,
+    onVideoError,
+    onVideoCanPlay
 }, ref) => {
     const [detectedWidth, setDetectedWidth] = useState<number | null>(null);
     const [detectedHeight, setDetectedHeight] = useState<number | null>(null);
@@ -154,6 +158,8 @@ export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
                     preload="auto"
                     className="video-player"
                     onLoadedMetadata={handleLoadedMetadata}
+                    onError={onVideoError}
+                    onCanPlay={onVideoCanPlay}
                 />
             </div>
         </div>

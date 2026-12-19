@@ -22,7 +22,7 @@ export const WorkspaceHeader: React.FC<WorkspaceHeaderProps> = ({ currentMatch, 
         setName(currentMatch.name || '');
         setPlayer1(currentMatch.player1 || '');
         setPlayer2(currentMatch.player2 || '');
-    }, [currentMatch]);
+    }, [currentMatch.id, currentMatch.name, currentMatch.player1, currentMatch.player2]);
 
     const handleSave = async () => {
         if (!name.trim()) {

@@ -54,9 +54,7 @@ def update_render_job_status(
                 r.video_duration_seconds = video_duration_seconds
         updated_renders.append(r.model_dump())
     
-    match_dict = match.model_dump()
-    match_dict["renders"] = updated_renders
-    db_repo.create_match(match_dict)
+    db_repo.update_match_fields(match_id, {"renders": updated_renders})
 
 
 CANCELLED_RENDER_JOBS = set()
@@ -89,11 +87,14 @@ def cancel_render_job(match_id: str, render_id: str, db_repo) -> bool:
 
 
 def run_cancellable_cmd(cmd: List[str], render_id: str):
-    """Executes a subprocess command while checking for cancellation signals."""
+    """Executes a subprocess command while checking for cancellation signals and applying CPU priority throttling."""
     if render_id in CANCELLED_RENDER_JOBS:
         raise InterruptedError("Render job cancelled by user.")
 
+    from app.job_queue import apply_process_nice
+
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    apply_process_nice(proc.pid)
     RUNNING_PROCESSES[render_id] = proc
     try:
         ret = proc.wait()
@@ -105,117 +106,45 @@ def run_cancellable_cmd(cmd: List[str], render_id: str):
         RUNNING_PROCESSES.pop(render_id, None)
 
 
-def execute_render_job(
-    match_id: str,
-    render_id: str,
-    db_repo,
-    storage_provider
-):
+def _get_s3_cache_thresholds() -> Tuple[int, int, int]:
+    """Returns (min_clips, max_file_bytes, free_headroom_bytes) for adaptive local S3 source caching."""
+    try:
+        min_clips = max(1, int(os.getenv("RENDER_S3_CACHE_MIN_CLIPS", "15")))
+    except ValueError:
+        min_clips = 15
+    try:
+        max_bytes = max(1, int(os.getenv("RENDER_S3_CACHE_MAX_BYTES", str(1500 * 1024 * 1024))))
+    except ValueError:
+        max_bytes = 1500 * 1024 * 1024
+    try:
+        headroom = max(0, int(os.getenv("RENDER_S3_CACHE_FREE_HEADROOM_BYTES", str(512 * 1024 * 1024))))
+    except ValueError:
+        headroom = 512 * 1024 * 1024
+    return min_clips, max_bytes, headroom
+
+
+def should_cache_s3_source_locally(
+    clip_count: int,
+    object_size: Optional[int],
+    cache_dir: str
+) -> bool:
     """
-    Background worker task executing video rendering for a match.
-    Enforces 1080p max resolution capping, '-preset superfast', color space preservation/HDR tone-mapping,
-    and positive render option signals (include_scoreboard, include_game_cards).
+    Decides whether a high-rally S3 render should download the source video once into temp_dir
+    instead of performing repeated remote HTTP range seeks and TLS handshakes per clip.
+    Safely guards small EC2 volumes by requiring ample free disk headroom.
     """
-    render_start_time = time.time()
-    record = db_repo.get_match(match_id)
-    if not record:
-        logger.error(f"Render failed: Match {match_id} not found.")
-        return
-
-    match = Match.model_validate(record)
-    
-    # Locate target render job configuration
-    target_job: Optional[RenderJob] = None
-    for r in match.renders:
-        if r.id == render_id:
-            target_job = r
-            break
-
-    if not target_job:
-        logger.error(f"Render failed: RenderJob {render_id} not found in match {match_id}.")
-        return
-
-    options = target_job.options
-    highlights_only = options.highlights_only
-    include_scoreboard = options.include_scoreboard
-    include_game_cards = options.include_game_cards
-    cpu_mode = options.cpu_mode
-
-    events = match.events
-    if not events:
-        update_render_job_status(
-            match_id, render_id, db_repo,
-            status="failed", progress=0, stage="Failed",
-            error="No events logged for this match."
-        )
-        return
-
-    if highlights_only:
-        events = [e for e in events if getattr(e, "isHighlight", False)]
-        if not events:
-            update_render_job_status(
-                match_id, render_id, db_repo,
-                status="failed", progress=0, stage="Failed",
-                error="No highlighted clips found in this match."
-            )
-            return
-
-    # Check input raw video file
-    if not match.video_filename:
-        update_render_job_status(
-            match_id, render_id, db_repo,
-            status="failed", progress=0, stage="Failed",
-            error="Match missing raw video upload."
-        )
-        return
-
-    update_render_job_status(
-        match_id, render_id, db_repo,
-        status="rendering", progress=5, stage="Downloading raw video from S3"
-    )
-
-    # Working Directory setup
-    local_base = getattr(storage_provider, "base_dir", "storage")
-    remote_video_key = f"uploads/{match.video_filename}"
-    local_input_file = os.path.join(local_base, remote_video_key)
-
-    # Determine input video source (S3 presigned URL for direct range streaming if S3 active, or local file)
-    if getattr(storage_provider, "bucket_name", None) or os.getenv("STORAGE_TYPE") == "s3":
-        video_input_source = storage_provider.get_download_url(remote_video_key, expiration=7200)
-        if not video_input_source:
-            update_render_job_status(
-                match_id, render_id, db_repo,
-                status="failed", progress=0, stage="Failed",
-                error="Failed to generate S3 streaming URL."
-            )
-            return
-        log_msg = f"INFO:     [S3 DIRECT RANGE STREAMING] URL generated for match {match_id}: {video_input_source[:80]}..."
-        print(log_msg, flush=True)
-        logger.info(log_msg)
-        update_render_job_status(
-            match_id, render_id, db_repo,
-            status="rendering", progress=5, stage="Streaming clips directly from S3 (0s download wait)"
-        )
-    elif os.path.exists(local_input_file):
-        video_input_source = local_input_file
-        update_render_job_status(
-            match_id, render_id, db_repo,
-            status="rendering", progress=5, stage="Using local raw video source"
-        )
-    else:
-        os.makedirs(os.path.dirname(local_input_file), exist_ok=True)
-        download_success = storage_provider.download_file(remote_video_key, local_input_file)
-        if not download_success or not os.path.exists(local_input_file):
-            update_render_job_status(
-                match_id, render_id, db_repo,
-                status="failed", progress=0, stage="Failed",
-                error="Failed to retrieve raw video file from storage."
-            )
-            return
-        video_input_source = local_input_file
-
-    temp_dir = os.path.join(local_base, "temp_render_work", f"{match_id}_{render_id}")
-    os.makedirs(temp_dir, exist_ok=True)
+    min_clips, max_bytes, headroom = _get_s3_cache_thresholds()
+    if clip_count < min_clips:
+        return False
+    if object_size is None or object_size <= 0 or object_size > max_bytes:
+        return False
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        free_bytes = shutil.disk_usage(cache_dir).free
+        required_bytes = int(object_size * 2.5) + headroom
+        return free_bytes >= required_bytes
+    except OSError:
+        return False
 
 def probe_video_stream_info(
     video_source_path: str,
@@ -349,14 +278,24 @@ def build_ffmpeg_clip_cmd(
     output_path: str
 ) -> List[str]:
     """Constructs FFmpeg command list for rendering a rally video clip segment."""
+    http_opts: List[str] = []
+    if video_input_source.startswith(("http://", "https://")):
+        # Reuse TCP/TLS connections across byte-range seeks and recover cleanly from transient disconnects
+        http_opts = [
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+            "-multiple_requests", "1",
+        ]
+
     filter_graph = f"scale={width}:{height}[vscaled]"
     if overlay_path and os.path.exists(overlay_path):
         filter_graph = f"[0:v]scale={width}:{height}[vscaled];[vscaled][1:v]overlay=0:0[outv]"
         map_v = "[outv]"
-        inputs = ["-i", video_input_source, "-i", overlay_path]
+        inputs = http_opts + ["-i", video_input_source, "-i", overlay_path]
     else:
         map_v = "[vscaled]"
-        inputs = ["-i", video_input_source]
+        inputs = http_opts + ["-i", video_input_source]
 
     cp, ct, cs = get_nclc_codes(color_primaries, color_trc, color_space)
     bsf_opt = f"h264_metadata=colour_primaries={cp}:transfer_characteristics={ct}:matrix_coefficients={cs}"
@@ -414,9 +353,12 @@ def execute_render_job(
 ):
     """
     Background worker task executing video rendering for a match.
-    Enforces 1080p max resolution capping, '-preset superfast', color space preservation/HDR tone-mapping,
-    and positive render option signals (include_scoreboard, include_game_cards).
+    Enforces concurrency limits via app.job_queue, CPU thread capping, 1080p max resolution capping,
+    '-preset superfast', color space preservation/HDR tone-mapping, and adaptive local S3 caching
+    for high-rally matches when disk space permits.
     """
+    from app.job_queue import acquire_render_slot, release_render_slot, get_ffmpeg_thread_count
+
     render_start_time = time.time()
     record = db_repo.get_match(match_id)
     if not record:
@@ -470,55 +412,98 @@ def execute_render_job(
         )
         return
 
-    update_render_job_status(
-        match_id, render_id, db_repo,
-        status="rendering", progress=5, stage="Downloading raw video from S3"
+    # Acquire global render concurrency slot so multiple renders serialize safely on t4g.small
+    slot_acquired = acquire_render_slot(
+        render_id=render_id,
+        is_cancelled_fn=lambda: render_id in CANCELLED_RENDER_JOBS,
+        on_queued_fn=lambda: update_render_job_status(
+            match_id, render_id, db_repo,
+            status="rendering", progress=0,
+            stage="Queued (waiting for active render to finish)"
+        ),
     )
+    if not slot_acquired:
+        CANCELLED_RENDER_JOBS.discard(render_id)
+        now_iso = datetime.utcnow().isoformat() + "Z"
+        update_render_job_status(
+            match_id, render_id, db_repo,
+            status="failed", progress=0, stage="Cancelled",
+            error="Render job cancelled by user.",
+            completed_at=now_iso
+        )
+        return
 
-    # Working Directory setup
     local_base = getattr(storage_provider, "base_dir", "storage")
-    remote_video_key = f"uploads/{match.video_filename}"
-    local_input_file = os.path.join(local_base, remote_video_key)
-
-    # Determine input video source (S3 presigned URL for direct range streaming if S3 active, or local file)
-    if getattr(storage_provider, "bucket_name", None) or os.getenv("STORAGE_TYPE") == "s3":
-        video_input_source = storage_provider.get_download_url(remote_video_key, expiration=7200)
-        if not video_input_source:
-            update_render_job_status(
-                match_id, render_id, db_repo,
-                status="failed", progress=0, stage="Failed",
-                error="Failed to generate S3 streaming URL."
-            )
-            return
-        log_msg = f"INFO:     [S3 DIRECT RANGE STREAMING] URL generated for match {match_id}: {video_input_source[:80]}..."
-        print(log_msg, flush=True)
-        logger.info(log_msg)
-        update_render_job_status(
-            match_id, render_id, db_repo,
-            status="rendering", progress=5, stage="Streaming clips directly from S3 (0s download wait)"
-        )
-    elif os.path.exists(local_input_file):
-        video_input_source = local_input_file
-        update_render_job_status(
-            match_id, render_id, db_repo,
-            status="rendering", progress=5, stage="Using local raw video source"
-        )
-    else:
-        os.makedirs(os.path.dirname(local_input_file), exist_ok=True)
-        download_success = storage_provider.download_file(remote_video_key, local_input_file)
-        if not download_success or not os.path.exists(local_input_file):
-            update_render_job_status(
-                match_id, render_id, db_repo,
-                status="failed", progress=0, stage="Failed",
-                error="Failed to retrieve raw video file from storage."
-            )
-            return
-        video_input_source = local_input_file
-
     temp_dir = os.path.join(local_base, "temp_render_work", f"{match_id}_{render_id}")
-    os.makedirs(temp_dir, exist_ok=True)
 
     try:
+        os.makedirs(temp_dir, exist_ok=True)
+        update_render_job_status(
+            match_id, render_id, db_repo,
+            status="rendering", progress=5, stage="Preparing video source"
+        )
+
+        # Working Directory setup
+        remote_video_key = f"uploads/{match.video_filename}"
+        local_input_file = os.path.join(local_base, remote_video_key)
+        is_s3 = bool(getattr(storage_provider, "bucket_name", None)) or os.getenv("STORAGE_TYPE") == "s3"
+
+        # Determine input video source:
+        # For high-rally S3 matches, cache source locally in temp_dir when disk headroom permits
+        # to eliminate repeated remote HTTP range seeks & TLS handshakes per rally clip.
+        video_input_source = None
+        if is_s3:
+            min_clips, _, _ = _get_s3_cache_thresholds()
+            if len(events) >= min_clips:
+                get_size = getattr(storage_provider, "get_object_size", None)
+                object_size = get_size(remote_video_key) if callable(get_size) else None
+                if should_cache_s3_source_locally(len(events), object_size, temp_dir):
+                    cached_source_path = os.path.join(temp_dir, f"source_{os.path.basename(match.video_filename)}")
+                    update_render_job_status(
+                        match_id, render_id, db_repo,
+                        status="rendering", progress=5,
+                        stage="Caching source video locally for fast multi-clip render"
+                    )
+                    if storage_provider.download_file(remote_video_key, cached_source_path) and os.path.exists(cached_source_path):
+                        video_input_source = cached_source_path
+                        logger.info(
+                            f"Cached S3 source locally ({object_size} bytes) for {len(events)}-clip render {render_id}"
+                        )
+
+            if not video_input_source:
+                video_input_source = storage_provider.get_download_url(remote_video_key, expiration=7200)
+                if not video_input_source:
+                    update_render_job_status(
+                        match_id, render_id, db_repo,
+                        status="failed", progress=0, stage="Failed",
+                        error="Failed to generate S3 streaming URL."
+                    )
+                    return
+                log_msg = f"INFO:     [S3 DIRECT RANGE STREAMING] URL generated for match {match_id}: {video_input_source[:80]}..."
+                print(log_msg, flush=True)
+                logger.info(log_msg)
+                update_render_job_status(
+                    match_id, render_id, db_repo,
+                    status="rendering", progress=5, stage="Streaming clips directly from S3 (0s download wait)"
+                )
+        elif os.path.exists(local_input_file):
+            video_input_source = local_input_file
+            update_render_job_status(
+                match_id, render_id, db_repo,
+                status="rendering", progress=5, stage="Using local raw video source"
+            )
+        else:
+            os.makedirs(os.path.dirname(local_input_file), exist_ok=True)
+            download_success = storage_provider.download_file(remote_video_key, local_input_file)
+            if not download_success or not os.path.exists(local_input_file):
+                update_render_job_status(
+                    match_id, render_id, db_repo,
+                    status="failed", progress=0, stage="Failed",
+                    error="Failed to retrieve raw video file from storage."
+                )
+                return
+            video_input_source = local_input_file
+
         # 1. Inspect Video Stream Information
         update_render_job_status(
             match_id, render_id, db_repo,
@@ -538,11 +523,11 @@ def execute_render_job(
         color_trc = stream_info["color_trc"]
         color_primaries = stream_info["color_primaries"]
 
-        # 2. Encoder Selection (-preset superfast for CPU / Linux)
+        # 2. Encoder Selection (-preset superfast + bounded threads for CPU / Linux)
         is_macos = sys.platform == "darwin"
         if cpu_mode or not is_macos:
             encoder = "libx264"
-            encoder_opts = ["-preset", "superfast", "-crf", "18"]
+            encoder_opts = ["-preset", "superfast", "-crf", "18", "-threads", str(get_ffmpeg_thread_count())]
         else:
             encoder = "h264_videotoolbox"
             bitrate = "30M"
@@ -766,6 +751,7 @@ def execute_render_job(
             error=str(e)
         )
     finally:
+        release_render_slot(render_id)
         CANCELLED_RENDER_JOBS.discard(render_id)
         RUNNING_PROCESSES.pop(render_id, None)
         if os.path.exists(temp_dir):
