@@ -58,7 +58,7 @@ def cleanup_interrupted_renders_on_startup():
                     r["error"] = "Render interrupted by server restart. Please retry."
                     updated = True
             if updated:
-                db.create_match(m_dict)
+                db.update_match_fields(m_dict["id"], {"renders": renders})
     except Exception as e:
         import logging
         logging.getLogger(__name__).warning(f"Startup render cleanup encountered an error: {e}")
@@ -336,7 +336,7 @@ def create_render_job(match_id: str, render_create: RenderCreate, background_tas
     )
 
     match.renders.append(new_job)
-    db.create_match(match.model_dump())
+    db.update_match_fields(match_id, {"renders": [r.model_dump() for r in match.renders]})
 
     # Trigger background execution
     background_tasks.add_task(execute_render_job, match_id, new_job.id, db, storage)
@@ -405,8 +405,7 @@ def delete_render_job(match_id: str, render_id: str, current_user: dict = Depend
     if target_job.filename:
         storage.delete_file(f"renders/{target_job.filename}")
 
-    match.renders = remaining_renders
-    db.create_match(match.model_dump())
+    db.update_match_fields(match_id, {"renders": [r.model_dump() for r in remaining_renders]})
     return {"status": "success", "message": f"RenderJob {render_id} deleted."}
 
 

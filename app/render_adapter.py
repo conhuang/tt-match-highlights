@@ -54,9 +54,7 @@ def update_render_job_status(
                 r.video_duration_seconds = video_duration_seconds
         updated_renders.append(r.model_dump())
     
-    match_dict = match.model_dump()
-    match_dict["renders"] = updated_renders
-    db_repo.create_match(match_dict)
+    db_repo.update_match_fields(match_id, {"renders": updated_renders})
 
 
 CANCELLED_RENDER_JOBS = set()
@@ -93,17 +91,10 @@ def run_cancellable_cmd(cmd: List[str], render_id: str):
     if render_id in CANCELLED_RENDER_JOBS:
         raise InterruptedError("Render job cancelled by user.")
 
-    from app.job_queue import get_ffmpeg_nice_preexec
+    from app.job_queue import apply_process_nice
 
-    popen_kwargs: Dict[str, Any] = {
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-    }
-    nice_fn = get_ffmpeg_nice_preexec()
-    if nice_fn is not None:
-        popen_kwargs["preexec_fn"] = nice_fn
-
-    proc = subprocess.Popen(cmd, **popen_kwargs)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    apply_process_nice(proc.pid)
     RUNNING_PROCESSES[render_id] = proc
     try:
         ret = proc.wait()

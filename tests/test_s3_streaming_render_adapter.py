@@ -57,14 +57,15 @@ class TestS3StreamingRenderAdapter(unittest.TestCase):
         # Verify S3 presigned URL was fetched
         mock_storage.get_download_url.assert_called_once_with("uploads/match_s3_test_123.mp4", expiration=7200)
 
-        # Verify DB updates included 'Streaming clips directly from S3'
-        saved_calls = mock_db.create_match.call_args_list
+        # Verify DB updates used targeted renders-only update_match_fields and included S3 streaming stage
+        saved_calls = mock_db.update_match_fields.call_args_list
         self.assertTrue(len(saved_calls) > 0)
-        
+        mock_db.create_match.assert_not_called()
+
         stages_updated = []
         for call_item in saved_calls:
-            match_arg = call_item[0][0]
-            for r in match_arg.get("renders", []):
+            fields_arg = call_item[0][1]
+            for r in fields_arg.get("renders", []):
                 stages_updated.append(r.get("stage"))
 
         self.assertIn("Streaming clips directly from S3 (0s download wait)", stages_updated)

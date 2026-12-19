@@ -357,6 +357,86 @@ class TestJobQueueAndS3RenderOptimization(unittest.TestCase):
             self.assertEqual(len(clip_cmds), 20)
             self.assertIn("-threads", clip_cmds[0])
             self.assertNotIn("-multiple_requests", clip_cmds[0])
+            # Verify preexec_fn is NEVER passed to Popen (keeps posix_spawn safe in multi-threaded workers)
+            for call in mock_popen.call_args_list:
+                self.assertNotIn("preexec_fn", call.kwargs)
+
+    def test_update_render_job_status_preserves_concurrent_event_edits(self):
+        """
+        Regression test: update_render_job_status must update only the 'renders' column via
+        update_match_fields so concurrent event edits written after get_match are never wiped.
+        """
+        from app.render_adapter import update_render_job_status
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = SQLiteRepository(os.path.join(tmpdir, "concurrent.db"))
+            match_id = "concurrent_render_event_match"
+            repo.create_match(
+                Match(
+                    id=match_id,
+                    name="Concurrent Test",
+                    player1="Alice",
+                    player2="Bob",
+                    events=[{"start": 1.0, "end": 3.0, "winner": "Alice", "game": 1}],
+                    renders=[
+                        RenderJob(
+                            id="r_live",
+                            type="full_match",
+                            status="rendering",
+                            progress=10,
+                            stage="Encoding",
+                        )
+                    ],
+                ).model_dump()
+            )
+
+            # Simulate a concurrent user autosave landing right after update_render_job_status reads the match
+            orig_get = repo.get_match
+            injected = {"done": False}
+
+            def get_with_concurrent_event_write(mid):
+                snapshot = orig_get(mid)
+                if not injected["done"]:
+                    injected["done"] = True
+                    repo.update_match_events(
+                        mid,
+                        [
+                            {"start": 1.0, "end": 3.0, "winner": "Alice", "game": 1},
+                            {"start": 5.0, "end": 8.0, "winner": "Bob", "game": 1},
+                        ],
+                    )
+                return snapshot
+
+            with patch.object(repo, "get_match", side_effect=get_with_concurrent_event_write):
+                update_render_job_status(
+                    match_id,
+                    "r_live",
+                    repo,
+                    status="rendering",
+                    progress=55,
+                    stage="FFmpeg Encoding (Segment 5/10)",
+                )
+
+            final = orig_get(match_id)
+            self.assertEqual(final["renders"][0]["progress"], 55)
+            self.assertEqual(len(final["events"]), 2)
+            self.assertEqual(final["events"][1]["winner"], "Bob")
+
+    def test_run_throttled_subprocess_uses_setpriority_without_preexec_fn(self):
+        """Verify run_throttled_subprocess avoids preexec_fn and applies os.setpriority on spawned PID."""
+        from app.job_queue import run_throttled_subprocess
+
+        with patch("os.setpriority") as mock_setpriority:
+            res = run_throttled_subprocess([sys.executable, "-c", "print('ok')"])
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(res.stdout.strip(), "ok")
+            if os.name == "posix":
+                mock_setpriority.assert_called_once()
+                prio_which, pid_arg, nice_arg = mock_setpriority.call_args.args
+                self.assertEqual(prio_which, os.PRIO_PROCESS)
+                self.assertIsInstance(pid_arg, int)
+                self.assertGreater(pid_arg, 0)
+                self.assertEqual(nice_arg, 10)
 
 
 if __name__ == "__main__":

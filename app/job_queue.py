@@ -1,6 +1,7 @@
 import os
+import subprocess
 import threading
-from typing import Callable, Optional, Set
+from typing import Callable, List, Optional, Set
 
 
 def _parse_positive_int(env_var: str, default: int) -> int:
@@ -54,25 +55,47 @@ def get_ffmpeg_thread_count() -> int:
     return max(1, cpu_count - 1)
 
 
-def get_ffmpeg_nice_preexec() -> Optional[Callable[[], None]]:
+def get_ffmpeg_nice_level() -> int:
+    """Returns configured POSIX nice level for background FFmpeg processes (0 disables throttling)."""
+    return _parse_non_negative_int("FFMPEG_NICE", 10)
+
+
+def apply_process_nice(pid: Optional[int]) -> bool:
     """
-    Returns a POSIX preexec_fn that lowers FFmpeg CPU priority via os.nice()
-    so background encodes do not starve the web server container.
-    Set FFMPEG_NICE=0 to disable.
+    Lowers CPU scheduling priority of a spawned child process using os.setpriority()
+    instead of subprocess preexec_fn, keeping posix_spawn enabled and avoiding
+    fork-after-threads deadlocks inside multi-threaded FastAPI workers.
     """
-    if os.name != "posix":
-        return None
-    nice_level = _parse_non_negative_int("FFMPEG_NICE", 10)
+    if os.name != "posix" or not hasattr(os, "setpriority") or not hasattr(os, "PRIO_PROCESS"):
+        return False
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    nice_level = get_ffmpeg_nice_level()
     if nice_level <= 0:
-        return None
+        return False
+    try:
+        os.setpriority(os.PRIO_PROCESS, pid, nice_level)
+        return True
+    except (OSError, PermissionError, ProcessLookupError):
+        return False
 
-    def _apply_nice() -> None:
-        try:
-            os.nice(nice_level)
-        except OSError:
-            pass
 
-    return _apply_nice
+def run_throttled_subprocess(
+    cmd: List[str],
+    *,
+    capture_output: bool = True,
+    text: bool = True,
+) -> subprocess.CompletedProcess:
+    """
+    Runs a subprocess without preexec_fn (preserving posix_spawn) and lowers its CPU priority
+    via os.setpriority() right after spawn.
+    """
+    stdout_pipe = subprocess.PIPE if capture_output else None
+    stderr_pipe = subprocess.PIPE if capture_output else None
+    proc = subprocess.Popen(cmd, stdout=stdout_pipe, stderr=stderr_pipe, text=text)
+    apply_process_nice(proc.pid)
+    stdout, stderr = proc.communicate()
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def is_render_active() -> bool:

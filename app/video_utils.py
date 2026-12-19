@@ -89,7 +89,7 @@ def optimize_video_for_faststart(video_path: str, output_path: Optional[str] = N
     if not os.path.exists(video_path):
         return False
 
-    from app.job_queue import get_ffmpeg_nice_preexec
+    from app.job_queue import run_throttled_subprocess
 
     temp_output = output_path or f"{video_path}.faststart.mp4"
     try:
@@ -105,11 +105,7 @@ def optimize_video_for_faststart(video_path: str, output_path: Optional[str] = N
             "-movflags", "+faststart",
             temp_output
         ]
-        run_kwargs: Dict[str, Any] = {"capture_output": True, "text": True}
-        nice_fn = get_ffmpeg_nice_preexec()
-        if nice_fn is not None:
-            run_kwargs["preexec_fn"] = nice_fn
-        result = subprocess.run(cmd, **run_kwargs)
+        result = run_throttled_subprocess(cmd, capture_output=True, text=True)
         if result.returncode == 0 and os.path.exists(temp_output) and os.path.getsize(temp_output) > 0:
             if output_path is None:
                 os.replace(temp_output, video_path)
@@ -142,7 +138,7 @@ def generate_preview(video_path: str, output_path: str, target_height: int = 720
     if not is_url and not os.path.exists(video_path):
         return False
 
-    from app.job_queue import get_ffmpeg_thread_count, get_ffmpeg_nice_preexec
+    from app.job_queue import get_ffmpeg_thread_count, run_throttled_subprocess
 
     try:
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -160,11 +156,7 @@ def generate_preview(video_path: str, output_path: str, target_height: int = 720
             "-movflags", "+faststart",
             output_path
         ]
-        run_kwargs: Dict[str, Any] = {"capture_output": True, "text": True}
-        nice_fn = get_ffmpeg_nice_preexec()
-        if nice_fn is not None:
-            run_kwargs["preexec_fn"] = nice_fn
-        result = subprocess.run(cmd, **run_kwargs)
+        result = run_throttled_subprocess(cmd, capture_output=True, text=True)
         if result.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
             logger.info(f"{target_height}p preview generation succeeded: {output_path}")
             return True
