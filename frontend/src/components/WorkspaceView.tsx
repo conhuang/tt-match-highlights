@@ -90,7 +90,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     const [activePreviewUrl, setActivePreviewUrl] = useState<string | null>(null);
     const [activePreviewRenderId, setActivePreviewRenderId] = useState<string | null>(null);
 
-    // Keep activeVideoSrc strictly keyed on semantic identity (match.id, selectedResolution, activePreviewUrl)
+    // Keep activeVideoSrc strictly keyed on semantic identity (match.id, video_filename, selectedResolution, activePreviewUrl)
     // so event autosaves or render status updates never reload or seek-reset the video element.
     useEffect(() => {
         if (activePreviewUrl) {
@@ -98,7 +98,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         } else {
             setActiveVideoSrc(resolveUrlForResolution(selectedResolution));
         }
-    }, [currentMatch.id, selectedResolution, activePreviewUrl, resolveUrlForResolution]);
+    }, [currentMatch.id, currentMatch.video_filename, selectedResolution, activePreviewUrl, resolveUrlForResolution]);
 
     // Reset render preview state if switching to a different match
     const prevMatchIdRef = useRef<string>(currentMatch.id);
