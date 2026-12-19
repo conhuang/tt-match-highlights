@@ -31,6 +31,17 @@ class DatabaseRepository(ABC):
         pass
 
     @abstractmethod
+    def update_match_metadata(
+        self,
+        match_id: str,
+        fps: Optional[float] = None,
+        duration: Optional[float] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> Optional[dict]:
+        pass
+
+    @abstractmethod
     def update_match_fields(self, match_id: str, fields: dict) -> Optional[dict]:
         pass
 
@@ -188,6 +199,38 @@ class SQLiteRepository(DatabaseRepository):
             conn.commit()
         return self.get_match(match_id)
 
+    def update_match_metadata(
+        self,
+        match_id: str,
+        fps: Optional[float] = None,
+        duration: Optional[float] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> Optional[dict]:
+        updates = []
+        params = []
+        for col, val in (
+            ("fps", fps),
+            ("duration", duration),
+            ("width", width),
+            ("height", height),
+        ):
+            if val is not None:
+                updates.append(f"{col} = ?")
+                params.append(val)
+
+        if not updates:
+            return self.get_match(match_id)
+
+        params.append(match_id)
+        with self._get_connection() as conn:
+            conn.execute(
+                f"UPDATE matches SET {', '.join(updates)} WHERE id = ?",
+                tuple(params),
+            )
+            conn.commit()
+        return self.get_match(match_id)
+
     _UPDATABLE_COLUMNS = {
         "name",
         "player1",
@@ -224,7 +267,7 @@ class SQLiteRepository(DatabaseRepository):
         with self._get_connection() as conn:
             conn.execute(
                 f"UPDATE matches SET {', '.join(set_clauses)} WHERE id = ?",
-                tuple(values)
+                tuple(values),
             )
             conn.commit()
         return self.get_match(match_id)
@@ -347,6 +390,43 @@ class DynamoDBRepository(DatabaseRepository):
             ReturnValues="ALL_NEW"
         )
         return _from_dynamo_item(response.get("Attributes"))
+
+    def update_match_metadata(
+        self,
+        match_id: str,
+        fps: Optional[float] = None,
+        duration: Optional[float] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> Optional[dict]:
+        set_parts = []
+        expr_names = {}
+        expr_values = {}
+        for attr, val in (
+            ("fps", fps),
+            ("duration", duration),
+            ("width", width),
+            ("height", height),
+        ):
+            if val is not None:
+                name_key = f"#{attr}"
+                val_key = f":{attr}"
+                set_parts.append(f"{name_key} = {val_key}")
+                expr_names[name_key] = attr
+                expr_values[val_key] = _to_dynamo_item(val)
+
+        if not set_parts:
+            return self.get_match(match_id)
+
+        response = self.table.update_item(
+            Key={"id": match_id},
+            UpdateExpression="SET " + ", ".join(set_parts),
+            ExpressionAttributeNames=expr_names,
+            ExpressionAttributeValues=expr_values,
+            ReturnValues="ALL_NEW",
+        )
+        attrs = response.get("Attributes")
+        return _from_dynamo_item(attrs) if attrs is not None else None
 
     _UPDATABLE_FIELDS = {
         "name",

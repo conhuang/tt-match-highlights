@@ -1,5 +1,8 @@
 import os
+import logging
+import tempfile
 import threading
+from collections import deque
 from io import BytesIO
 from datetime import datetime
 from fastapi import FastAPI, UploadFile, File, HTTPException, status, Request, BackgroundTasks, Depends, Query
@@ -10,6 +13,8 @@ from typing import List, Optional
 from app.models import Match, MatchCreate, MatchUpdate, RenderCreate, RenderJob, RenderOptions
 from app.database import get_db_repository
 from app.storage import get_storage_provider
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Table Tennis Highlights API")
 
@@ -62,6 +67,33 @@ def cleanup_interrupted_renders_on_startup():
     except Exception as e:
         import logging
         logging.getLogger(__name__).warning(f"Startup render cleanup encountered an error: {e}")
+
+def cleanup_stale_preview_temp_files(temp_dir: Optional[str] = None) -> int:
+    """Removes stale *_720p.mp4 and *_480p.mp4 preview temp files left behind by a previous crash."""
+    target_dir = temp_dir or tempfile.gettempdir()
+    removed = 0
+    try:
+        if not os.path.isdir(target_dir):
+            return 0
+        for entry in os.listdir(target_dir):
+            if entry.endswith("_720p.mp4") or entry.endswith("_480p.mp4"):
+                full_path = os.path.join(target_dir, entry)
+                if os.path.isfile(full_path):
+                    try:
+                        os.remove(full_path)
+                        removed += 1
+                    except OSError:
+                        pass
+    except Exception as e:
+        logger.warning(f"Startup preview temp cleanup encountered an error: {e}")
+    return removed
+
+@app.on_event("startup")
+def cleanup_stale_previews_on_startup():
+    """On server startup, cleans up any stale temporary preview MP4 files from the temp directory."""
+    removed = cleanup_stale_preview_temp_files()
+    if removed:
+        logger.info(f"Startup cleanup removed {removed} stale preview temp file(s).")
 
 from fastapi.responses import FileResponse
 
@@ -587,126 +619,274 @@ def initialize_multipart(match_id: str, init_data: MultipartInit, current_user: 
         )
 
 from fastapi.responses import FileResponse, StreamingResponse
-import logging
 
-logger = logging.getLogger(__name__)
-
-_preview_generation_in_progress = set()
 _preview_lock = threading.Lock()
-_preview_semaphore = threading.Semaphore(1)
+_preview_cond = threading.Condition(_preview_lock)
+_preview_exec_lock = threading.Lock()
+_preview_queue: deque = deque()
+_preview_queued_set: set = set()
+_preview_hints: dict = {}
+_preview_active_match_id: Optional[str] = None
+_preview_worker_thread: Optional[threading.Thread] = None
+_active_preview_cancel_event: Optional[threading.Event] = None
+_active_preview_process = None
+
+
+def _set_active_preview_process(proc) -> None:
+    """Tracks the currently running preview FFmpeg process and terminates it if preemption is already active."""
+    global _active_preview_process
+    with _preview_lock:
+        _active_preview_process = proc
+        cancel_evt = _active_preview_cancel_event
+        if proc is not None and cancel_evt is not None and cancel_evt.is_set():
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except Exception:
+                pass
+
+
+def preempt_active_preview() -> None:
+    """Signals cancellation and terminates any active preview FFmpeg subprocess when a render job starts."""
+    with _preview_lock:
+        if _active_preview_cancel_event is not None:
+            _active_preview_cancel_event.set()
+        proc = _active_preview_process
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                logger.info("Preempted active preview FFmpeg process for incoming render job.")
+        except Exception as e:
+            logger.warning(f"Failed to terminate active preview FFmpeg process: {e}")
+
+
+def _ensure_preview_worker_locked() -> None:
+    """Starts the single background preview worker thread if not already running. Caller must hold _preview_lock."""
+    global _preview_worker_thread
+    if _preview_worker_thread is None or not _preview_worker_thread.is_alive():
+        _preview_worker_thread = threading.Thread(
+            target=_preview_worker_loop,
+            name="preview-generator-worker",
+            daemon=True,
+        )
+        _preview_worker_thread.start()
+
+
+def resume_preview_worker() -> None:
+    """Wakes the preview worker once all active render jobs have finished."""
+    with _preview_cond:
+        if _preview_queue:
+            _ensure_preview_worker_locked()
+        _preview_cond.notify_all()
+
+
+def _preview_worker_loop() -> None:
+    """Single background worker draining the deduplicated FIFO preview queue, yielding immediately to renders."""
+    from app.render_adapter import has_active_renders
+
+    while True:
+        with _preview_cond:
+            while not _preview_queue or has_active_renders():
+                if _preview_queue and has_active_renders():
+                    _preview_cond.wait(timeout=1.0)
+                else:
+                    _preview_cond.wait()
+
+            match_id = _preview_queue.popleft()
+            _preview_queued_set.discard(match_id)
+            local_file_hint = _preview_hints.pop(match_id, None)
+
+        result = _run_match_previews(match_id, local_file_hint=local_file_hint)
+        if result == "preempted":
+            with _preview_cond:
+                if match_id not in _preview_queued_set:
+                    _preview_queue.appendleft(match_id)
+                    _preview_queued_set.add(match_id)
+
+
+def enqueue_match_previews(match_id: str, local_file_hint: Optional[str] = None) -> bool:
+    """Enqueues a match onto the deduplicated FIFO preview generation queue and wakes the worker thread."""
+    with _preview_cond:
+        if match_id in _preview_queued_set or _preview_active_match_id == match_id:
+            return False
+        _preview_queue.append(match_id)
+        _preview_queued_set.add(match_id)
+        if local_file_hint:
+            _preview_hints[match_id] = local_file_hint
+        _ensure_preview_worker_locked()
+        _preview_cond.notify_all()
+        return True
+
+
+def _run_match_previews(match_id: str, local_file_hint: Optional[str] = None) -> str:
+    """Generates missing 720p/480p previews for a match under _preview_exec_lock. Returns status string."""
+    global _preview_active_match_id, _active_preview_cancel_event
+    from app.render_adapter import has_active_renders
+
+    with _preview_exec_lock:
+        run_cancel_event = threading.Event()
+        with _preview_lock:
+            if has_active_renders():
+                logger.info(f"Deferring preview generation for {match_id}: active render job is in progress.")
+                return "preempted"
+            _active_preview_cancel_event = run_cancel_event
+            _preview_active_match_id = match_id
+
+        preview_720_local = None
+        preview_480_local = None
+        try:
+            record = db.get_match(match_id)
+            if not record:
+                return "skipped"
+            match = Match.model_validate(record)
+            if not match.video_filename:
+                return "skipped"
+
+            has_720 = bool(match.preview_video_filename)
+            has_480 = bool(match.preview_video_480p_filename)
+            if has_720 and has_480:
+                return "skipped"
+            if has_480 and match.height is not None and 0 < match.height <= 720:
+                return "skipped"
+
+            from app.video_utils import extract_video_metadata, generate_preview
+            from app.storage import S3StorageProvider
+
+            user_prefix = _get_user_storage_prefix(match)
+            remote_video = f"uploads/{match.video_filename}"
+
+            # Determine source input
+            video_input = None
+            if local_file_hint and os.path.exists(local_file_hint):
+                video_input = local_file_hint
+            elif isinstance(storage, S3StorageProvider) or os.getenv("STORAGE_TYPE") == "s3":
+                video_input = storage.get_download_url(remote_video, expiration=7200)
+            else:
+                video_input = storage.get_local_path(remote_video)
+
+            if not video_input:
+                logger.error(f"Cannot resolve source video for match {match_id}")
+                return "error"
+
+            # Extract metadata if needed
+            src_height = match.height or 0
+            if not src_height or src_height == 0:
+                meta = extract_video_metadata(video_input)
+                extracted_height = meta.get("height")
+                src_height = extracted_height or 1080
+                match.height = src_height
+                match.width = meta.get("width")
+                match.duration = meta.get("duration")
+                match.fps = meta.get("fps")
+                if meta and any(meta.get(k) is not None for k in ("fps", "duration", "width", "height")):
+                    try:
+                        db.update_match_metadata(
+                            match_id,
+                            fps=meta.get("fps"),
+                            duration=meta.get("duration"),
+                            width=meta.get("width"),
+                            height=extracted_height,
+                        )
+                    except Exception as meta_err:
+                        logger.warning(f"Failed to persist extracted metadata for match {match_id}: {meta_err}")
+
+            preview_720_local = os.path.join(tempfile.gettempdir(), f"{match_id}_720p.mp4")
+            preview_480_local = os.path.join(tempfile.gettempdir(), f"{match_id}_480p.mp4")
+
+            # Generate 720p if missing and source is > 720
+            new_720_filename = None
+            if not has_720 and src_height > 720:
+                if run_cancel_event.is_set() or has_active_renders():
+                    logger.info(f"Preempted preview generation for {match_id} before 720p: render job active.")
+                    return "preempted"
+                generated_720 = generate_preview(
+                    video_input,
+                    preview_720_local,
+                    720,
+                    cancel_event=run_cancel_event,
+                    active_process_hook=_set_active_preview_process,
+                )
+                if run_cancel_event.is_set() or has_active_renders():
+                    logger.info(f"Preempted preview generation for {match_id} during 720p: render job active.")
+                    return "preempted"
+                if generated_720:
+                    new_720_filename = f"{user_prefix}/{match_id}_720p.mp4"
+                    storage.upload_file(preview_720_local, f"previews/{new_720_filename}")
+                    db.update_match_previews(match_id, preview_720=new_720_filename)
+                    has_720 = True
+
+            # Generate 480p if missing
+            new_480_filename = None
+            if not has_480:
+                if run_cancel_event.is_set() or has_active_renders():
+                    logger.info(f"Preempted preview generation for {match_id} before 480p: render job active.")
+                    return "preempted"
+                input_for_480 = preview_720_local if (has_720 and os.path.exists(preview_720_local)) else video_input
+                generated_480 = generate_preview(
+                    input_for_480,
+                    preview_480_local,
+                    480,
+                    cancel_event=run_cancel_event,
+                    active_process_hook=_set_active_preview_process,
+                )
+                if run_cancel_event.is_set() or has_active_renders():
+                    logger.info(f"Preempted preview generation for {match_id} during 480p: render job active.")
+                    return "preempted"
+                if generated_480:
+                    new_480_filename = f"{user_prefix}/{match_id}_480p.mp4"
+                    storage.upload_file(preview_480_local, f"previews/{new_480_filename}")
+                    db.update_match_previews(match_id, preview_480=new_480_filename)
+                    has_480 = True
+
+            if new_720_filename or new_480_filename:
+                logger.info(f"Generated previews for match {match_id}: 720p={new_720_filename}, 480p={new_480_filename}")
+            return "completed"
+        except Exception as e:
+            logger.error(f"ensure_match_previews failed for match {match_id}: {e}")
+            return "error"
+        finally:
+            _set_active_preview_process(None)
+            temp_root = os.path.abspath(tempfile.gettempdir())
+            for f in (preview_720_local, preview_480_local):
+                if not f:
+                    continue
+                try:
+                    if os.path.exists(f) and os.path.abspath(f).startswith(temp_root):
+                        os.remove(f)
+                except OSError:
+                    pass
+            with _preview_lock:
+                if _active_preview_cancel_event is run_cancel_event:
+                    _active_preview_cancel_event = None
+                if _preview_active_match_id == match_id:
+                    _preview_active_match_id = None
+
 
 def ensure_match_previews(match_id: str, local_file_hint: Optional[str] = None):
     """Ensures 720p and 480p preview videos exist for a match, generating them on-demand if missing."""
     with _preview_lock:
-        if match_id in _preview_generation_in_progress:
+        if _preview_active_match_id == match_id:
             return
-        _preview_generation_in_progress.add(match_id)
-
-    # Acquire global preview semaphore (non-blocking: if another preview is already encoding, skip to avoid CPU overload)
-    acquired = _preview_semaphore.acquire(blocking=False)
-    if not acquired:
-        with _preview_lock:
-            _preview_generation_in_progress.discard(match_id)
-        logger.info(f"Skipping preview generation for {match_id}: another preview generation is already active.")
-        return
-
-    try:
-        from app.render_adapter import RUNNING_PROCESSES
-        from app.job_queue import is_render_active
-        if is_render_active() or RUNNING_PROCESSES:
-            logger.info(f"Skipping preview generation for {match_id}: active render job is in progress.")
-            return
-
-        record = db.get_match(match_id)
-        if not record:
-            return
-        match = Match.model_validate(record)
-        if not match.video_filename:
-            return
-
-        has_720 = bool(match.preview_video_filename)
-        has_480 = bool(match.preview_video_480p_filename)
-        if has_720 and has_480:
-            return
-
-        from app.video_utils import extract_video_metadata, generate_preview
-        from app.storage import S3StorageProvider
-        import tempfile
-
-        user_prefix = _get_user_storage_prefix(match)
-        remote_video = f"uploads/{match.video_filename}"
-        
-        # Determine source input
-        video_input = None
-        if local_file_hint and os.path.exists(local_file_hint):
-            video_input = local_file_hint
-        elif isinstance(storage, S3StorageProvider) or os.getenv("STORAGE_TYPE") == "s3":
-            video_input = storage.get_download_url(remote_video)
-        else:
-            local_base = getattr(storage, "base_dir", "storage")
-            video_input = os.path.join(local_base, remote_video)
-
-        if not video_input:
-            logger.error(f"Cannot resolve source video for match {match_id}")
-            return
-
-        # Extract metadata if needed
-        src_height = match.height or 0
-        if not src_height or src_height == 0:
-            meta = extract_video_metadata(video_input)
-            src_height = meta.get("height") or 1080
-            match.height = src_height
-            match.width = meta.get("width")
-            match.duration = meta.get("duration")
-            match.fps = meta.get("fps")
-
-        preview_720_local = os.path.join(tempfile.gettempdir(), f"{match_id}_720p.mp4")
-        preview_480_local = os.path.join(tempfile.gettempdir(), f"{match_id}_480p.mp4")
-
-        # Generate 720p if missing and source is > 720
-        new_720_filename = None
-        if not has_720 and src_height > 720:
-            if is_render_active() or RUNNING_PROCESSES:
-                logger.info(f"Aborting preview generation for {match_id}: render job started.")
-                return
-            if generate_preview(video_input, preview_720_local, 720):
-                new_720_filename = f"{user_prefix}/{match_id}_720p.mp4"
-                storage.upload_file(preview_720_local, f"previews/{new_720_filename}")
-                has_720 = True
-
-        # Generate 480p if missing
-        new_480_filename = None
-        if not has_480:
-            if is_render_active() or RUNNING_PROCESSES:
-                logger.info(f"Aborting preview generation for {match_id}: render job started.")
-                return
-            input_for_480 = preview_720_local if (has_720 and os.path.exists(preview_720_local)) else video_input
-            if generate_preview(input_for_480, preview_480_local, 480):
-                new_480_filename = f"{user_prefix}/{match_id}_480p.mp4"
-                storage.upload_file(preview_480_local, f"previews/{new_480_filename}")
-                has_480 = True
-
-        # Clean up local temporary preview files
-        for f in (preview_720_local, preview_480_local):
+        if match_id in _preview_queued_set:
             try:
-                if os.path.exists(f) and f.startswith(tempfile.gettempdir()):
-                    os.remove(f)
-            except OSError:
+                _preview_queue.remove(match_id)
+            except ValueError:
                 pass
+            _preview_queued_set.discard(match_id)
+            _preview_hints.pop(match_id, None)
 
-        if new_720_filename or new_480_filename:
-            db.update_match_previews(
-                match_id,
-                preview_720=new_720_filename,
-                preview_480=new_480_filename
-            )
-            logger.info(f"Generated previews for match {match_id}: 720p={new_720_filename}, 480p={new_480_filename}")
-    except Exception as e:
-        logger.error(f"ensure_match_previews failed for match {match_id}: {e}")
-    finally:
-        _preview_semaphore.release()
-        with _preview_lock:
-            _preview_generation_in_progress.discard(match_id)
+    result = _run_match_previews(match_id, local_file_hint=local_file_hint)
+    if result == "preempted":
+        enqueue_match_previews(match_id)
+
+
+from app.render_adapter import register_render_lifecycle_hooks
+register_render_lifecycle_hooks(
+    on_start=preempt_active_preview,
+    on_idle=resume_preview_worker,
+)
+
 
 def process_post_upload_tasks(match_id: str, remote_path: str, local_file_path: str):
     """Background task to run FastStart optimization and extract video metadata asynchronously."""
@@ -715,13 +895,16 @@ def process_post_upload_tasks(match_id: str, remote_path: str, local_file_path: 
     from app.job_queue import post_upload_semaphore
 
     is_s3 = isinstance(storage, S3StorageProvider) or os.getenv("STORAGE_TYPE") == "s3"
-    downloaded_for_s3 = False
+    downloaded_s3_file = False
+
     with post_upload_semaphore:
         try:
             if is_s3:
-                os.makedirs(os.path.dirname(local_file_path), exist_ok=True)
+                parent_dir = os.path.dirname(local_file_path)
+                if parent_dir:
+                    os.makedirs(parent_dir, exist_ok=True)
+                downloaded_s3_file = True
                 if storage.download_file(remote_path, local_file_path):
-                    downloaded_for_s3 = True
                     if optimize_video_for_faststart(local_file_path):
                         storage.upload_file(local_file_path, remote_path)
             elif os.path.exists(local_file_path):
@@ -729,24 +912,27 @@ def process_post_upload_tasks(match_id: str, remote_path: str, local_file_path: 
 
             if os.path.exists(local_file_path):
                 meta = extract_video_metadata(local_file_path)
-                if db.get_match(match_id):
-                    db.update_match_fields(match_id, {
-                        "fps": meta.get("fps"),
-                        "duration": meta.get("duration"),
-                        "width": meta.get("width"),
-                        "height": meta.get("height"),
-                    })
+                if meta and any(meta.get(k) is not None for k in ("fps", "duration", "width", "height")):
+                    db.update_match_metadata(
+                        match_id,
+                        fps=meta.get("fps"),
+                        duration=meta.get("duration"),
+                        width=meta.get("width"),
+                        height=meta.get("height"),
+                    )
 
-            # Ensure 720p and 480p previews are generated
+            # Ensure 720p and 480p previews are generated synchronously before S3 temp cleanup
             ensure_match_previews(match_id, local_file_hint=local_file_path)
         except Exception as e:
             logger.error(f"Background post-processing failed for match {match_id}: {e}")
         finally:
-            if downloaded_for_s3 and os.path.exists(local_file_path):
-                try:
-                    os.remove(local_file_path)
-                except OSError:
-                    pass
+            if is_s3 and downloaded_s3_file:
+                for temp_path in (local_file_path, f"{local_file_path}.faststart.mp4"):
+                    try:
+                        if temp_path and os.path.exists(temp_path):
+                            os.remove(temp_path)
+                    except OSError as cleanup_err:
+                        logger.warning(f"Failed to remove temporary S3 file {temp_path}: {cleanup_err}")
 
 @app.post("/api/matches/{match_id}/upload/complete")
 def complete_multipart(match_id: str, complete_data: MultipartComplete, background_tasks: BackgroundTasks, current_user: dict = Depends(get_current_user)):
@@ -886,12 +1072,22 @@ def stream_match_preview(match_id: str, request: Request, background_tasks: Back
         return stream_match_video(match_id, request)
 
     from app.storage import S3StorageProvider
+    preview_720 = record.get("preview_video_filename")
+    preview_480 = record.get("preview_video_480p_filename")
     target_filename = None
+    queued_preview = False
 
     if res == "480p":
-        target_filename = record.get("preview_video_480p_filename") or record.get("preview_video_filename")
+        target_filename = preview_480 or preview_720
+        if not preview_480:
+            background_tasks.add_task(enqueue_match_previews, match_id)
+            queued_preview = True
     else:  # 720p or default
-        target_filename = record.get("preview_video_filename") or record.get("preview_video_480p_filename")
+        target_filename = preview_720 or preview_480
+        height = record.get("height")
+        if res in (None, "720p") and not preview_720 and ((height or 0) > 720 or not height):
+            background_tasks.add_task(enqueue_match_previews, match_id)
+            queued_preview = True
 
     if target_filename:
         preview_remote = f"previews/{target_filename}"
@@ -924,7 +1120,8 @@ def stream_match_preview(match_id: str, request: Request, background_tasks: Back
                 return StreamingResponse(stream_data["iter"], status_code=stream_data["status_code"], headers=headers)
 
     # Fall back to standard match video stream and auto-trigger preview generation in background
-    background_tasks.add_task(ensure_match_previews, match_id)
+    if not queued_preview:
+        background_tasks.add_task(enqueue_match_previews, match_id)
     return stream_match_video(match_id, request)
 
 @app.get("/api/matches/{match_id}/thumbnail")
@@ -1011,14 +1208,26 @@ def delete_match(match_id: str, current_user: dict = Depends(get_current_user)):
         )
     match = Match.model_validate(record)
     _verify_match_owner(match, current_user)
-        
-    match = Match.model_validate(record)
     
-    # Delete associated files from storage
+    # Delete associated files from storage (deduplicated)
+    keys_to_delete = []
     if match.video_filename:
-        storage.delete_file(f"uploads/{match.video_filename}")
+        keys_to_delete.append(f"uploads/{match.video_filename}")
+    if match.preview_video_filename:
+        keys_to_delete.append(f"previews/{match.preview_video_filename}")
+    if match.preview_video_480p_filename:
+        keys_to_delete.append(f"previews/{match.preview_video_480p_filename}")
     if match.rendered_video_filename:
-        storage.delete_file(f"renders/{match.rendered_video_filename}")
+        keys_to_delete.append(f"renders/{match.rendered_video_filename}")
+    for render_job in (match.renders or []):
+        if render_job.filename:
+            keys_to_delete.append(f"renders/{render_job.filename}")
+
+    deleted_keys = set()
+    for remote_key in keys_to_delete:
+        if remote_key not in deleted_keys:
+            storage.delete_file(remote_key)
+            deleted_keys.add(remote_key)
         
     # Delete metadata record
     success = db.delete_match(match_id)
