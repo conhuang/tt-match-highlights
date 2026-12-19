@@ -7,7 +7,7 @@ import { SidebarLogs } from './SidebarLogs';
 import { RenderHistory } from './RenderHistory';
 import { MatchStatsView } from './MatchStatsView';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
-import { saveMatchEvents, updateMatch, createRenderJob, fetchMatchRenders, deleteRenderJob, cancelRenderJob } from '../services/api';
+import { fetchMatch, saveMatchEvents, updateMatch, createRenderJob, fetchMatchRenders, deleteRenderJob, cancelRenderJob } from '../services/api';
 import { RenderOptionsForm } from './RenderOptionsForm';
 import { FirstServerCard } from './FirstServerCard';
 
@@ -99,6 +99,27 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             setActiveVideoSrc(target.url);
         }
     };
+
+    const handleRetryVideo = useCallback(async () => {
+        try {
+            const refreshed = await fetchMatch(currentMatch.id);
+            onMatchUpdated(refreshed);
+            const resMap = refreshed.preview_resolutions || {};
+            const nextUrl = activePreviewUrl
+                ? activePreviewUrl
+                : (selectedResolution === '480p'
+                    ? (resMap['480p'] || `/api/matches/${refreshed.id}/preview?res=480p`)
+                    : selectedResolution === 'original'
+                        ? (resMap['original'] || refreshed.video_url || `/api/matches/${refreshed.id}/stream`)
+                        : (resMap['720p'] || refreshed.preview_video_url || `/api/matches/${refreshed.id}/preview?res=720p`));
+            setActiveVideoSrc(nextUrl);
+        } catch (err) {
+            console.error('Failed to refresh match for video retry:', err);
+        }
+        if (videoRef.current) {
+            videoRef.current.load();
+        }
+    }, [currentMatch.id, onMatchUpdated, activePreviewUrl, selectedResolution]);
 
     // Polling for active render jobs progress
     useEffect(() => {
@@ -345,6 +366,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                         pendingSeekTime={pendingSeekTime}
                         wasPlaying={wasPlaying}
                         onSeekRestored={() => setPendingSeekTime(null)}
+                        onRetryVideo={handleRetryVideo}
                     />
                     <StatusPanel
                         pendingStartTime={pendingStartTime}

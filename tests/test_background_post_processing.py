@@ -101,6 +101,66 @@ class TestBackgroundPostProcessing(unittest.TestCase):
         self.assertEqual(args[0], process_post_upload_tasks)
         self.assertEqual(args[1], self.match_id)
 
+    @patch("app.main.storage")
+    @patch("app.video_utils.generate_preview")
+    def test_ensure_match_previews_persists_480p_even_if_720p_fails(self, mock_gen, mock_storage):
+        """Verify 480p preview is persisted immediately even if subsequent 720p transcoding fails."""
+        from app.main import ensure_match_previews
+
+        # Seed match with 1080p video and no previews
+        m = self.match.model_dump()
+        m["video_filename"] = f"admin/{self.match_id}.mov"
+        m["height"] = 1080
+        db.create_match(m)
+
+        local_src = os.path.join("storage_test_bg", "uploads", f"admin/{self.match_id}.mov")
+        os.makedirs(os.path.dirname(local_src), exist_ok=True)
+        with open(local_src, "wb") as f:
+            f.write(b"dummy")
+
+        def fake_gen(src, out_path, target_height=720):
+            if target_height == 480:
+                with open(out_path, "wb") as f:
+                    f.write(b"fake480")
+                return True
+            return False  # 720p fails
+
+        mock_gen.side_effect = fake_gen
+        mock_storage.upload_file.return_value = True
+
+        ensure_match_previews(self.match_id, local_file_hint=local_src)
+
+        updated = db.get_match(self.match_id)
+        self.assertEqual(updated["preview_video_480p_filename"], f"admin/{self.match_id}_480p.mp4")
+        self.assertIsNone(updated["preview_video_filename"])
+
+    @patch("app.main.ensure_match_previews")
+    @patch("app.video_utils.extract_video_metadata")
+    @patch("app.video_utils.optimize_video_for_faststart")
+    @patch("app.main.storage")
+    def test_process_post_upload_tasks_cleans_up_s3_temp_file(self, mock_storage, mock_faststart, mock_extract, _mock_previews):
+        """Verify downloaded S3 temp file is deleted in finally block after post-processing."""
+        temp_local = os.path.join("storage_test_bg", "uploads", f"temp_{self.match_id}.mov")
+        os.makedirs(os.path.dirname(temp_local), exist_ok=True)
+
+        def fake_download(_remote, local_dest):
+            with open(local_dest, "wb") as f:
+                f.write(b"downloaded from s3")
+            return True
+
+        mock_storage.download_file.side_effect = fake_download
+        mock_faststart.return_value = False
+        mock_extract.return_value = {"fps": 30.0, "duration": 10.0, "width": 1920, "height": 1080}
+
+        with patch.dict(os.environ, {"STORAGE_TYPE": "s3"}):
+            process_post_upload_tasks(
+                match_id=self.match_id,
+                remote_path=f"uploads/admin/{self.match_id}.mov",
+                local_file_path=temp_local,
+            )
+
+        self.assertFalse(os.path.exists(temp_local))
+
 
 if __name__ == "__main__":
     unittest.main()

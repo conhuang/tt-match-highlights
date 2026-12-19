@@ -1,7 +1,7 @@
 import { forwardRef, useState, useEffect, useRef } from 'react';
 import { Match } from '../types';
-import { Badge } from './ui';
-import { Film, Sliders, Monitor, ChevronDown, Check } from 'lucide-react';
+import { Badge, Button } from './ui';
+import { Film, Sliders, Monitor, ChevronDown, Check, AlertTriangle, RefreshCw, Loader2 } from 'lucide-react';
 
 export interface ResolutionOption {
     id: string;
@@ -19,6 +19,7 @@ interface VideoSectionProps {
     pendingSeekTime?: number | null;
     wasPlaying?: boolean;
     onSeekRestored?: () => void;
+    onRetryVideo?: () => Promise<void> | void;
 }
 
 export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
@@ -30,12 +31,20 @@ export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
     availableResolutions = [],
     pendingSeekTime,
     wasPlaying,
-    onSeekRestored
+    onSeekRestored,
+    onRetryVideo
 }, ref) => {
     const [detectedWidth, setDetectedWidth] = useState<number | null>(null);
     const [detectedHeight, setDetectedHeight] = useState<number | null>(null);
     const [isMenuOpen, setIsMenuOpen] = useState<boolean>(false);
+    const [playbackError, setPlaybackError] = useState<boolean>(false);
+    const [isRetrying, setIsRetrying] = useState<boolean>(false);
     const dropdownRef = useRef<HTMLDivElement>(null);
+
+    // Clear playback error whenever video source changes
+    useEffect(() => {
+        setPlaybackError(false);
+    }, [src]);
 
     // Close resolution menu on outside click
     useEffect(() => {
@@ -54,6 +63,7 @@ export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
 
     const handleLoadedMetadata = (e: React.SyntheticEvent<HTMLVideoElement>) => {
         const video = e.currentTarget;
+        setPlaybackError(false);
         if (video.videoWidth && video.videoHeight) {
             setDetectedWidth(video.videoWidth);
             setDetectedHeight(video.videoHeight);
@@ -68,6 +78,24 @@ export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
             onSeekRestored?.();
         }
     };
+
+    const handleVideoError = () => {
+        setPlaybackError(true);
+    };
+
+    const handleRetryClick = async () => {
+        setIsRetrying(true);
+        setPlaybackError(false);
+        try {
+            await onRetryVideo?.();
+        } finally {
+            setIsRetrying(false);
+        }
+    };
+
+    const isPreviewPending = !activePreviewUrl
+        && !match.preview_video_480p_filename
+        && !match.preview_video_filename;
 
     const width = match.width || detectedWidth;
     const height = match.height || detectedHeight;
@@ -154,7 +182,50 @@ export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
                     preload="auto"
                     className="video-player"
                     onLoadedMetadata={handleLoadedMetadata}
+                    onError={handleVideoError}
                 />
+                {playbackError && (
+                    <div className="video-error-overlay" role="alert">
+                        <div className="video-error-card">
+                            <Badge
+                                variant={isPreviewPending ? 'warning' : 'failed'}
+                                icon={isPreviewPending ? <Loader2 size={12} className="spin-icon" /> : <AlertTriangle size={12} />}
+                            >
+                                {isPreviewPending ? 'Preparing Web Preview' : 'Playback Error'}
+                            </Badge>
+                            <h4 className="video-error-title">
+                                {isPreviewPending
+                                    ? 'Browser-compatible preview is being generated'
+                                    : 'Unable to play video stream'}
+                            </h4>
+                            <p className="video-error-message">
+                                {isPreviewPending
+                                    ? 'This source video format (such as HEVC/HDR .mov) could not be decoded directly in your browser. A web-compatible MP4 preview is being generated in the background — try again shortly.'
+                                    : 'The browser could not load or decode this video stream. Try reloading or switching to 480p preview.'}
+                            </p>
+                            <div className="video-error-actions">
+                                <Button
+                                    variant="primary"
+                                    size="sm"
+                                    icon={<RefreshCw size={14} />}
+                                    isLoading={isRetrying}
+                                    onClick={handleRetryClick}
+                                >
+                                    {isRetrying ? 'Checking...' : 'Retry Playback'}
+                                </Button>
+                                {!activePreviewUrl && selectedResolution !== '480p' && onSelectResolution && (
+                                    <Button
+                                        variant="secondary"
+                                        size="sm"
+                                        onClick={() => onSelectResolution('480p')}
+                                    >
+                                        Switch to 480p
+                                    </Button>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                )}
             </div>
         </div>
     );
