@@ -67,6 +67,10 @@ class StorageProvider(ABC):
         """Lists already uploaded parts for an active multipart upload."""
         pass
 
+    def get_local_path(self, remote_name: str) -> Optional[str]:
+        """Return the local filesystem path for a stored object, or None for remote storage."""
+        return None
+
 
 class LocalStorageProvider(StorageProvider):
     """
@@ -82,6 +86,9 @@ class LocalStorageProvider(StorageProvider):
 
     def _get_local_path(self, remote_name: str) -> str:
         return os.path.join(self.base_dir, remote_name)
+
+    def get_local_path(self, remote_name: str) -> Optional[str]:
+        return self._get_local_path(remote_name)
 
     def upload_file(self, local_path: str, remote_name: str) -> bool:
         dest = self._get_local_path(remote_name)
@@ -256,6 +263,8 @@ class S3StorageProvider(StorageProvider):
         )
         self.bucket_name = bucket_name
 
+    def get_local_path(self, remote_name: str) -> Optional[str]:
+        return None
 
     def upload_file(self, local_path: str, remote_name: str) -> bool:
         from botocore.exceptions import ClientError
