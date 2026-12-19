@@ -73,6 +73,7 @@ class TestGeneratePreviewVideoUtils(unittest.TestCase):
             with open(self.out_video, "wb") as f:
                 f.write(b"encoded mp4 bytes")
             proc = MagicMock()
+            proc.pid = 43210
             proc.returncode = 0
             proc.stderr = MagicMock()
             proc.stderr.read.return_value = ""
@@ -83,7 +84,7 @@ class TestGeneratePreviewVideoUtils(unittest.TestCase):
         mock_popen.side_effect = fake_popen
 
         hook_calls = []
-        with patch.dict(os.environ, {}, clear=False):
+        with patch.dict(os.environ, {}, clear=False), patch("app.video_utils.os.setpriority") as mock_setpriority:
             os.environ.pop("PREVIEW_FFMPEG_THREADS", None)
             ok = generate_preview(
                 self.src_video,
@@ -92,38 +93,36 @@ class TestGeneratePreviewVideoUtils(unittest.TestCase):
                 active_process_hook=hook_calls.append,
             )
 
-        self.assertTrue(ok)
-        cmd = captured["cmd"]
+            self.assertTrue(ok)
+            cmd = captured["cmd"]
 
-        # Pixel format and color metadata + H.264 VUI BSF
-        self.assertIn("-pix_fmt", cmd)
-        self.assertEqual(cmd[cmd.index("-pix_fmt") + 1], "yuv420p")
-        self.assertIn("-bsf:v", cmd)
-        self.assertEqual(
-            cmd[cmd.index("-bsf:v") + 1],
-            "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
-        )
-        self.assertEqual(cmd[cmd.index("-color_primaries") + 1], "bt709")
-        self.assertEqual(cmd[cmd.index("-color_trc") + 1], "bt709")
-        self.assertEqual(cmd[cmd.index("-colorspace") + 1], "bt709")
+            # Pixel format and color metadata + H.264 VUI BSF
+            self.assertIn("-pix_fmt", cmd)
+            self.assertEqual(cmd[cmd.index("-pix_fmt") + 1], "yuv420p")
+            self.assertIn("-bsf:v", cmd)
+            self.assertEqual(
+                cmd[cmd.index("-bsf:v") + 1],
+                "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
+            )
+            self.assertEqual(cmd[cmd.index("-color_primaries") + 1], "bt709")
+            self.assertEqual(cmd[cmd.index("-color_trc") + 1], "bt709")
+            self.assertEqual(cmd[cmd.index("-colorspace") + 1], "bt709")
 
-        # AAC re-encode instead of stream copy
-        self.assertEqual(cmd[cmd.index("-c:a") + 1], "aac")
-        self.assertEqual(cmd[cmd.index("-b:a") + 1], "128k")
-        self.assertNotIn("copy", cmd)
+            # AAC re-encode instead of stream copy
+            self.assertEqual(cmd[cmd.index("-c:a") + 1], "aac")
+            self.assertEqual(cmd[cmd.index("-b:a") + 1], "128k")
+            self.assertNotIn("copy", cmd)
 
-        # Default thread cap = 1
-        self.assertEqual(cmd[cmd.index("-threads") + 1], "1")
+            # Default thread cap = 1
+            self.assertEqual(cmd[cmd.index("-threads") + 1], "1")
 
-        # POSIX nice(19)
-        if os.name == "posix":
-            self.assertIn("preexec_fn", captured["kwargs"])
-            with patch("app.video_utils.os.nice") as mock_nice:
-                captured["kwargs"]["preexec_fn"]()
-                mock_nice.assert_called_once_with(19)
-            # Permission/OSError in nice should be swallowed safely
-            with patch("app.video_utils.os.nice", side_effect=OSError("not permitted")):
-                _lower_process_priority()
+            # Fork-safe POSIX priority lowering via os.setpriority (never preexec_fn)
+            self.assertNotIn("preexec_fn", captured["kwargs"])
+            if os.name == "posix" and hasattr(os, "setpriority") and hasattr(os, "PRIO_PROCESS"):
+                mock_setpriority.assert_called_once_with(os.PRIO_PROCESS, 43210, 19)
+                # Permission/OSError in setpriority should be swallowed safely
+                with patch("app.video_utils.os.setpriority", side_effect=OSError("not permitted")):
+                    self.assertFalse(_lower_process_priority(43210))
 
         # active_process_hook called with proc then None
         self.assertEqual(len(hook_calls), 2)

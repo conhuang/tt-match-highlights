@@ -36,8 +36,9 @@ export async function fetchMatches(): Promise<Match[]> {
     return response.json();
 }
 
-export async function fetchMatch(matchId: string): Promise<Match> {
-    const response = await fetch(`/api/matches/${matchId}`, {
+export async function fetchMatch(matchId: string, options?: { refreshUrls?: boolean }): Promise<Match> {
+    const query = options?.refreshUrls ? '?refresh_urls=true' : '';
+    const response = await fetch(`/api/matches/${matchId}${query}`, {
         headers: { ...getAuthHeaders() }
     });
     if (!response.ok) {
@@ -68,11 +69,17 @@ export async function deleteMatch(matchId: string): Promise<void> {
     }
 }
 
-export async function saveMatchEvents(matchId: string, events: MatchEvent[]): Promise<Match> {
-    const response = await fetch(`/api/matches/${matchId}`, {
-        method: 'PUT',
+export async function saveMatchEvents(
+    matchId: string,
+    events: MatchEvent[],
+    options?: { signal?: AbortSignal; keepalive?: boolean }
+): Promise<Match> {
+    const response = await fetch(`/api/matches/${matchId}?include_urls=false`, {
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-        body: JSON.stringify({ events })
+        body: JSON.stringify({ events }),
+        signal: options?.signal,
+        keepalive: options?.keepalive
     });
     if (!response.ok) {
         throw new Error('Failed to save match events.');
@@ -80,11 +87,17 @@ export async function saveMatchEvents(matchId: string, events: MatchEvent[]): Pr
     return response.json();
 }
 
-export async function updateMatch(matchId: string, updates: Partial<Match>): Promise<Match> {
-    const response = await fetch(`/api/matches/${matchId}`, {
-        method: 'PUT',
+export async function updateMatch(
+    matchId: string,
+    updates: Partial<Match>,
+    options?: { includeUrls?: boolean; signal?: AbortSignal }
+): Promise<Match> {
+    const includeUrls = options?.includeUrls ? 'true' : 'false';
+    const response = await fetch(`/api/matches/${matchId}?include_urls=${includeUrls}`, {
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-        body: JSON.stringify(updates)
+        body: JSON.stringify(updates),
+        signal: options?.signal
     });
     if (!response.ok) {
         throw new Error('Failed to update match.');

@@ -19,11 +19,21 @@ def _get_preview_ffmpeg_threads() -> str:
     return str(threads)
 
 
-def _lower_process_priority() -> None:
+def _lower_process_priority(pid: Optional[int] = None) -> bool:
+    """
+    Lowers CPU scheduling priority of a spawned preview FFmpeg process via os.setpriority()
+    instead of subprocess preexec_fn, keeping posix_spawn enabled and avoiding
+    fork-after-threads deadlocks inside multi-threaded FastAPI workers.
+    """
+    if os.name != "posix" or not hasattr(os, "setpriority") or not hasattr(os, "PRIO_PROCESS"):
+        return False
+    if not isinstance(pid, int) or pid <= 0:
+        return False
     try:
-        os.nice(19)
-    except OSError:
-        pass
+        os.setpriority(os.PRIO_PROCESS, pid, 19)
+        return True
+    except (OSError, PermissionError, ProcessLookupError):
+        return False
 
 
 def _cleanup_partial_output(path: str) -> None:
@@ -116,6 +126,8 @@ def optimize_video_for_faststart(video_path: str, output_path: Optional[str] = N
     if not os.path.exists(video_path):
         return False
 
+    from app.job_queue import run_throttled_subprocess
+
     temp_output = output_path or f"{video_path}.faststart.mp4"
     try:
         cmd = [
@@ -130,7 +142,7 @@ def optimize_video_for_faststart(video_path: str, output_path: Optional[str] = N
             "-movflags", "+faststart",
             temp_output
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = run_throttled_subprocess(cmd, capture_output=True, text=True)
         if result.returncode == 0 and os.path.exists(temp_output) and os.path.getsize(temp_output) > 0:
             if output_path is None:
                 os.replace(temp_output, video_path)
@@ -161,8 +173,8 @@ def generate_preview(
     cancel_event: Optional[threading.Event] = None,
     active_process_hook: Optional[Callable[[Optional[subprocess.Popen]], None]] = None,
 ) -> bool:
-    """
-    Downscales a video to target_height (-vf scale=-2:min(target_height\\,ih)) using fast encoding
+    r"""
+    Downscales a video to target_height (-vf scale=-2:min(target_height\,ih)) using fast encoding
     with +faststart for smooth HTML5 web playback.
     """
     is_url = video_path.startswith("http://") or video_path.startswith("https://")
@@ -221,15 +233,13 @@ def generate_preview(
             "-movflags", "+faststart",
             output_path
         ]
-        popen_kwargs: Dict[str, Any] = {
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.PIPE,
-            "text": True,
-        }
-        if os.name == "posix":
-            popen_kwargs["preexec_fn"] = _lower_process_priority
-
-        proc = subprocess.Popen(cmd, **popen_kwargs)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        _lower_process_priority(getattr(proc, "pid", None))
         if active_process_hook is not None:
             active_process_hook(proc)
 

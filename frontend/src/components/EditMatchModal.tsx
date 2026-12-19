@@ -30,7 +30,7 @@ export const EditMatchModal: React.FC<EditMatchModalProps> = ({
             setFirstServer(currentMatch.first_server || 'player1');
             setError(null);
         }
-    }, [isOpen, currentMatch]);
+    }, [isOpen, currentMatch.id, currentMatch.name, currentMatch.player1, currentMatch.player2, currentMatch.first_server]);
 
     if (!isOpen) return null;
 

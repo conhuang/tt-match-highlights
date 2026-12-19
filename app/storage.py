@@ -1,8 +1,13 @@
+import logging
 import os
 import shutil
+import threading
+import time
 import uuid
 from abc import ABC, abstractmethod
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Tuple
+
+logger = logging.getLogger(__name__)
 
 class StorageProvider(ABC):
     """
@@ -69,6 +74,14 @@ class StorageProvider(ABC):
 
     def get_local_path(self, remote_name: str) -> Optional[str]:
         """Return the local filesystem path for a stored object, or None for remote storage."""
+        return None
+
+    def get_object_size(self, remote_name: str) -> Optional[int]:
+        """Returns the size in bytes of the stored object, or None if unavailable."""
+        return None
+
+    def invalidate_url_cache(self, remote_name: Optional[str] = None) -> None:
+        """Invalidates cached pre-signed URLs (if caching is used by this provider)."""
         return None
 
 
@@ -242,10 +255,18 @@ class LocalStorageProvider(StorageProvider):
                 "status_code": 200
             }
 
+    def get_object_size(self, remote_name: str) -> Optional[int]:
+        local_path = self._get_local_path(remote_name)
+        if os.path.exists(local_path):
+            return os.path.getsize(local_path)
+        return None
+
 
 class S3StorageProvider(StorageProvider):
     """
-    AWS S3 storage implementation.
+    AWS S3 storage implementation with in-memory pre-signed URL caching.
+    Reusing pre-signed URLs until near-expiry preserves browser HTTP byte-range
+    caching across GET/PUT requests and prevents video element reloads.
     """
     def __init__(self, bucket_name: str):
         try:
@@ -262,14 +283,28 @@ class S3StorageProvider(StorageProvider):
             config=Config(signature_version="s3v4")
         )
         self.bucket_name = bucket_name
+        # Cache maps (remote_name, expiration) -> (presigned_url, refresh_after_monotonic)
+        self._url_cache: Dict[Tuple[str, int], Tuple[str, float]] = {}
+        self._url_cache_lock = threading.Lock()
 
     def get_local_path(self, remote_name: str) -> Optional[str]:
         return None
+
+    def invalidate_url_cache(self, remote_name: Optional[str] = None) -> None:
+        """Clears cached pre-signed URLs for a specific S3 key or the entire cache."""
+        with self._url_cache_lock:
+            if remote_name is None:
+                self._url_cache.clear()
+            else:
+                keys_to_delete = [k for k in self._url_cache if k[0] == remote_name]
+                for k in keys_to_delete:
+                    self._url_cache.pop(k, None)
 
     def upload_file(self, local_path: str, remote_name: str) -> bool:
         from botocore.exceptions import ClientError
         try:
             self.s3_client.upload_file(local_path, self.bucket_name, remote_name)
+            self.invalidate_url_cache(remote_name)
             return True
         except ClientError:
             return False
@@ -278,6 +313,7 @@ class S3StorageProvider(StorageProvider):
         from botocore.exceptions import ClientError
         try:
             self.s3_client.upload_fileobj(file_obj, self.bucket_name, remote_name)
+            self.invalidate_url_cache(remote_name)
             return True
         except ClientError:
             return False
@@ -291,22 +327,55 @@ class S3StorageProvider(StorageProvider):
             logger.error(f"S3 download_file error for {remote_name}: {e}", exc_info=True)
             return False
 
-    def get_download_url(self, remote_name: str, expiration: int = 3600) -> str:
+    def get_download_url(self, remote_name: str, expiration: int = 3600, force_refresh: bool = False) -> str:
         from botocore.exceptions import ClientError
+        cache_key = (remote_name, expiration)
+        now = time.monotonic()
+
+        if not force_refresh:
+            with self._url_cache_lock:
+                cached = self._url_cache.get(cache_key)
+                if cached and now < cached[1]:
+                    return cached[0]
+
         try:
             url = self.s3_client.generate_presigned_url(
                 "get_object",
                 Params={"Bucket": self.bucket_name, "Key": remote_name},
                 ExpiresIn=expiration
             )
+            if url:
+                # Reuse cached URL until near-expiry (refresh 5m early for 1h URLs, proportional for shorter TTLs)
+                refresh_margin = min(300.0, max(30.0, expiration / 6.0))
+                if expiration <= 60:
+                    refresh_margin = expiration * 0.25
+                usable_ttl = max(0.0, expiration - refresh_margin)
+                with self._url_cache_lock:
+                    if len(self._url_cache) > 1000:
+                        expired = [k for k, (_, exp_t) in self._url_cache.items() if now >= exp_t]
+                        for k in expired:
+                            self._url_cache.pop(k, None)
+                    self._url_cache[cache_key] = (url, now + usable_ttl)
             return url
         except ClientError:
             return ""
+
+    def get_object_size(self, remote_name: str) -> Optional[int]:
+        from botocore.exceptions import ClientError
+        try:
+            head = self.s3_client.head_object(Bucket=self.bucket_name, Key=remote_name)
+            size = head.get("ContentLength")
+            return int(size) if size is not None else None
+        except ClientError:
+            return None
+        except Exception:
+            return None
 
     def delete_file(self, remote_name: str) -> bool:
         from botocore.exceptions import ClientError
         try:
             self.s3_client.delete_object(Bucket=self.bucket_name, Key=remote_name)
+            self.invalidate_url_cache(remote_name)
             return True
         except ClientError:
             return False
@@ -340,6 +409,7 @@ class S3StorageProvider(StorageProvider):
             UploadId=upload_id,
             MultipartUpload={"Parts": sorted_parts}
         )
+        self.invalidate_url_cache(remote_name)
         return True
 
 

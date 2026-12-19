@@ -63,7 +63,7 @@ def cleanup_interrupted_renders_on_startup():
                     r["error"] = "Render interrupted by server restart. Please retry."
                     updated = True
             if updated:
-                db.create_match(m_dict)
+                db.update_match_fields(m_dict["id"], {"renders": renders})
     except Exception as e:
         import logging
         logging.getLogger(__name__).warning(f"Startup render cleanup encountered an error: {e}")
@@ -215,24 +215,60 @@ def list_matches(current_user: dict = Depends(get_current_user)):
     
     return [_enrich_match_urls(m) for m in user_matches]
 
-def _enrich_match_urls(match: Match) -> dict:
+def _invalidate_match_url_cache(match: Match) -> None:
+    """Invalidates cached pre-signed URLs for all storage keys belonging to a match."""
+    invalidate = getattr(storage, "invalidate_url_cache", None)
+    if not callable(invalidate):
+        return
+    if match.video_filename:
+        invalidate(f"uploads/{match.video_filename}")
+    if match.preview_video_filename:
+        invalidate(f"previews/{match.preview_video_filename}")
+    if getattr(match, "preview_video_480p_filename", None):
+        invalidate(f"previews/{match.preview_video_480p_filename}")
+    if match.rendered_video_filename:
+        invalidate(f"renders/{match.rendered_video_filename}")
+    for r in match.renders:
+        if r.filename:
+            invalidate(f"renders/{r.filename}")
+
+
+def _enrich_match_urls(match: Match, include_urls: bool = True, refresh_urls: bool = False) -> dict:
     """Generates temporary pre-signed S3 playback URLs (or local paths) for a match and its renders."""
+    from app.scoring import compute_match_analytics
+
+    response_data = match.model_dump()
+    response_data["stats"] = compute_match_analytics(
+        events=match.events or [],
+        player1=match.player1,
+        player2=match.player2,
+        first_server=match.first_server or "player1"
+    )
+
+    if not include_urls:
+        return response_data
+
+    if refresh_urls:
+        _invalidate_match_url_cache(match)
+
+    is_s3 = (os.getenv("STORAGE_TYPE") == "s3")
+
     video_url = None
     if match.video_filename:
-        if os.getenv("STORAGE_TYPE") == "s3":
+        if is_s3:
             video_url = storage.get_download_url(f"uploads/{match.video_filename}")
         else:
             video_url = f"/api/matches/{match.id}/stream"
 
     preview_video_url = None
     if match.preview_video_filename:
-        if os.getenv("STORAGE_TYPE") == "s3":
+        if is_s3:
             preview_video_url = storage.get_download_url(f"previews/{match.preview_video_filename}")
         else:
             preview_video_url = f"/api/matches/{match.id}/preview"
     elif match.video_filename:
         preview_video_url = f"/api/matches/{match.id}/preview"
-        
+
     rendered_url = None
     if match.rendered_video_filename:
         rendered_url = storage.get_download_url(f"renders/{match.rendered_video_filename}")
@@ -245,7 +281,6 @@ def _enrich_match_urls(match: Match) -> dict:
         enriched_renders.append(r_dict)
 
     preview_resolutions = {}
-    is_s3 = (os.getenv("STORAGE_TYPE") == "s3")
 
     # 480p preview URL
     if getattr(match, "preview_video_480p_filename", None):
@@ -256,10 +291,10 @@ def _enrich_match_urls(match: Match) -> dict:
     elif match.preview_video_filename or match.video_filename:
         preview_resolutions["480p"] = f"/api/matches/{match.id}/preview?res=480p"
 
-    # 720p preview URL
+    # 720p preview URL (reuse already-resolved preview_video_url in S3 mode to avoid duplicate signing)
     if match.preview_video_filename:
         if is_s3:
-            preview_resolutions["720p"] = storage.get_download_url(f"previews/{match.preview_video_filename}")
+            preview_resolutions["720p"] = preview_video_url
         else:
             preview_resolutions["720p"] = f"/api/matches/{match.id}/preview?res=720p"
     elif match.video_filename and (match.height or 0) > 720:
@@ -269,24 +304,20 @@ def _enrich_match_urls(match: Match) -> dict:
     if video_url:
         preview_resolutions["original"] = video_url
 
-    response_data = match.model_dump()
     response_data["video_url"] = video_url
     response_data["preview_video_url"] = preview_video_url
     response_data["preview_resolutions"] = preview_resolutions
     response_data["rendered_video_url"] = rendered_url
     response_data["renders"] = enriched_renders
-    
-    from app.scoring import compute_match_analytics
-    response_data["stats"] = compute_match_analytics(
-        events=match.events or [],
-        player1=match.player1,
-        player2=match.player2,
-        first_server=match.first_server or "player1"
-    )
     return response_data
 
 @app.get("/api/matches/{match_id}")
-def get_match(match_id: str, background_tasks: BackgroundTasks, current_user: dict = Depends(get_current_user)):
+def get_match(
+    match_id: str,
+    background_tasks: BackgroundTasks,
+    refresh_urls: bool = Query(False),
+    current_user: dict = Depends(get_current_user)
+):
     """Retrieves a single match details along with temporary pre-signed playback URLs."""
     record = db.get_match(match_id)
     if not record:
@@ -298,7 +329,7 @@ def get_match(match_id: str, background_tasks: BackgroundTasks, current_user: di
     match = Match.model_validate(record)
     _verify_match_owner(match, current_user)
 
-    return _enrich_match_urls(match)
+    return _enrich_match_urls(match, include_urls=True, refresh_urls=refresh_urls)
 
 from app.render_adapter import execute_render_job
 
@@ -337,7 +368,7 @@ def create_render_job(match_id: str, render_create: RenderCreate, background_tas
     )
 
     match.renders.append(new_job)
-    db.create_match(match.model_dump())
+    db.update_match_fields(match_id, {"renders": [r.model_dump() for r in match.renders]})
 
     # Trigger background execution
     background_tasks.add_task(execute_render_job, match_id, new_job.id, db, storage)
@@ -406,8 +437,7 @@ def delete_render_job(match_id: str, render_id: str, current_user: dict = Depend
     if target_job.filename:
         storage.delete_file(f"renders/{target_job.filename}")
 
-    match.renders = remaining_renders
-    db.create_match(match.model_dump())
+    db.update_match_fields(match_id, {"renders": [r.model_dump() for r in remaining_renders]})
     return {"status": "success", "message": f"RenderJob {render_id} deleted."}
 
 
@@ -425,33 +455,40 @@ def cancel_render_job_endpoint(match_id: str, render_id: str, current_user: dict
     cancel_render_job(match_id, render_id, db)
     return {"status": "cancelling", "message": f"RenderJob {render_id} cancelled."}
 
-@app.put("/api/matches/{match_id}")
-def update_match(match_id: str, match_update: MatchUpdate, current_user: dict = Depends(get_current_user)):
-    """Updates match details or event logs in the database."""
+def _apply_match_update(
+    match_id: str,
+    match_update: MatchUpdate,
+    current_user: dict,
+    include_urls: bool = True
+) -> dict:
+    """Applies partial or full match updates using targeted DB writes and optional URL enrichment."""
     record = db.get_match(match_id)
     if not record:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Match with ID {match_id} not found."
         )
-    
+
     match = Match.model_validate(record)
     _verify_match_owner(match, current_user)
-    
+
     old_p1 = match.player1
     old_p2 = match.player2
-    
+
     update_data = match_update.model_dump(exclude_unset=True)
-    
+    fields_to_persist = {}
+
     # Update matching fields directly from match_update object, preserving Pydantic classes
     for field in update_data.keys():
         value = getattr(match_update, field)
         if value is not None:
             setattr(match, field, value)
-            
+            fields_to_persist[field] = update_data[field]
+
     # Propagate player name changes to existing events list
     p1_changed = match.player1 != old_p1
     p2_changed = match.player2 != old_p2
+    events_modified = "events" in fields_to_persist
     if (p1_changed or p2_changed) and match.events:
         for event in match.events:
             if p1_changed:
@@ -464,16 +501,48 @@ def update_match(match_id: str, match_update: MatchUpdate, current_user: dict = 
                     event.winner = match.player2
                 if event.timeout_player == old_p2:
                     event.timeout_player = match.player2
-        
+        events_modified = True
+
     # Recalculate scores and game numbers if events list was modified or player names changed
-    if ("events" in update_data or p1_changed or p2_changed) and match.events:
+    if events_modified and match.events:
         from app.scoring import compute_scores_and_games
         match.events = compute_scores_and_games(match.events, match.player1, match.player2)
-            
-    # Save back to database
-    updated = db.create_match(match.model_dump())
+
+    if events_modified:
+        fields_to_persist["events"] = [e.model_dump() for e in match.events]
+
+    # Persist only changed fields to avoid overwriting concurrent renders/previews or full-item rewrites
+    if set(fields_to_persist.keys()) == {"events"}:
+        updated = db.update_match_events(match_id, fields_to_persist["events"])
+    elif fields_to_persist:
+        updated = db.update_match_fields(match_id, fields_to_persist)
+    else:
+        updated = record
+
     updated_match = Match.model_validate(updated)
-    return _enrich_match_urls(updated_match)
+    return _enrich_match_urls(updated_match, include_urls=include_urls)
+
+
+@app.put("/api/matches/{match_id}")
+def update_match(
+    match_id: str,
+    match_update: MatchUpdate,
+    include_urls: bool = Query(True),
+    current_user: dict = Depends(get_current_user)
+):
+    """Updates match details or event logs in the database (supports ?include_urls=false to avoid re-signing S3 URLs)."""
+    return _apply_match_update(match_id, match_update, current_user, include_urls=include_urls)
+
+
+@app.patch("/api/matches/{match_id}")
+def patch_match(
+    match_id: str,
+    match_update: MatchUpdate,
+    include_urls: bool = Query(False),
+    current_user: dict = Depends(get_current_user)
+):
+    """Applies incremental/partial match updates without re-signing S3 URLs by default."""
+    return _apply_match_update(match_id, match_update, current_user, include_urls=include_urls)
 
 
 # --- S3 Direct Multipart Upload Endpoints ---
@@ -823,45 +892,47 @@ def process_post_upload_tasks(match_id: str, remote_path: str, local_file_path: 
     """Background task to run FastStart optimization and extract video metadata asynchronously."""
     from app.storage import S3StorageProvider
     from app.video_utils import extract_video_metadata, optimize_video_for_faststart
+    from app.job_queue import post_upload_semaphore
 
     is_s3 = isinstance(storage, S3StorageProvider) or os.getenv("STORAGE_TYPE") == "s3"
     downloaded_s3_file = False
 
-    try:
-        if is_s3:
-            parent_dir = os.path.dirname(local_file_path)
-            if parent_dir:
-                os.makedirs(parent_dir, exist_ok=True)
-            downloaded_s3_file = True
-            if storage.download_file(remote_path, local_file_path):
-                if optimize_video_for_faststart(local_file_path):
-                    storage.upload_file(local_file_path, remote_path)
-        elif os.path.exists(local_file_path):
-            optimize_video_for_faststart(local_file_path)
+    with post_upload_semaphore:
+        try:
+            if is_s3:
+                parent_dir = os.path.dirname(local_file_path)
+                if parent_dir:
+                    os.makedirs(parent_dir, exist_ok=True)
+                downloaded_s3_file = True
+                if storage.download_file(remote_path, local_file_path):
+                    if optimize_video_for_faststart(local_file_path):
+                        storage.upload_file(local_file_path, remote_path)
+            elif os.path.exists(local_file_path):
+                optimize_video_for_faststart(local_file_path)
 
-        if os.path.exists(local_file_path):
-            meta = extract_video_metadata(local_file_path)
-            if meta and any(meta.get(k) is not None for k in ("fps", "duration", "width", "height")):
-                db.update_match_metadata(
-                    match_id,
-                    fps=meta.get("fps"),
-                    duration=meta.get("duration"),
-                    width=meta.get("width"),
-                    height=meta.get("height"),
-                )
+            if os.path.exists(local_file_path):
+                meta = extract_video_metadata(local_file_path)
+                if meta and any(meta.get(k) is not None for k in ("fps", "duration", "width", "height")):
+                    db.update_match_metadata(
+                        match_id,
+                        fps=meta.get("fps"),
+                        duration=meta.get("duration"),
+                        width=meta.get("width"),
+                        height=meta.get("height"),
+                    )
 
-        # Ensure 720p and 480p previews are generated synchronously before S3 temp cleanup
-        ensure_match_previews(match_id, local_file_hint=local_file_path)
-    except Exception as e:
-        logger.error(f"Background post-processing failed for match {match_id}: {e}")
-    finally:
-        if is_s3 and downloaded_s3_file:
-            for temp_path in (local_file_path, f"{local_file_path}.faststart.mp4"):
-                try:
-                    if temp_path and os.path.exists(temp_path):
-                        os.remove(temp_path)
-                except OSError as cleanup_err:
-                    logger.warning(f"Failed to remove temporary S3 file {temp_path}: {cleanup_err}")
+            # Ensure 720p and 480p previews are generated synchronously before S3 temp cleanup
+            ensure_match_previews(match_id, local_file_hint=local_file_path)
+        except Exception as e:
+            logger.error(f"Background post-processing failed for match {match_id}: {e}")
+        finally:
+            if is_s3 and downloaded_s3_file:
+                for temp_path in (local_file_path, f"{local_file_path}.faststart.mp4"):
+                    try:
+                        if temp_path and os.path.exists(temp_path):
+                            os.remove(temp_path)
+                    except OSError as cleanup_err:
+                        logger.warning(f"Failed to remove temporary S3 file {temp_path}: {cleanup_err}")
 
 @app.post("/api/matches/{match_id}/upload/complete")
 def complete_multipart(match_id: str, complete_data: MultipartComplete, background_tasks: BackgroundTasks, current_user: dict = Depends(get_current_user)):
@@ -902,10 +973,11 @@ def complete_multipart(match_id: str, complete_data: MultipartComplete, backgrou
             detail=f"Failed to finalize video upload: {str(e)}"
         )
 
-    # Update match database metadata immediately
-    match.video_filename = unique_storage_name
-    match.original_filename = orig_filename
-    db.create_match(match.model_dump())
+    # Update match database metadata immediately using targeted partial update
+    db.update_match_fields(match_id, {
+        "video_filename": unique_storage_name,
+        "original_filename": orig_filename,
+    })
 
     # Schedule FastStart optimization and metadata extraction in background
     local_base = getattr(storage, "base_dir", "storage")
