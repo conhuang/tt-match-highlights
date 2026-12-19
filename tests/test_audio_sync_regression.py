@@ -645,9 +645,9 @@ class TestAudioSyncRegression(unittest.TestCase):
         self.assertNotIn("-color_trc", cmd)
         self.assertNotIn("-colorspace", cmd)
 
-    @patch("app.job_queue.run_throttled_subprocess")
-    @patch("subprocess.run")
-    def test_generate_preview_tonemaps_hdr_to_8bit_bt709(self, mock_run, mock_throttled):
+    @patch("app.video_utils.subprocess.Popen")
+    @patch("app.video_utils.subprocess.run")
+    def test_generate_preview_tonemaps_hdr_to_8bit_bt709(self, mock_run, mock_popen):
         """Verify generate_preview tone-maps HDR sources to 8-bit yuv420p BT.709 SDR with dynamic height scaling."""
         from app.video_utils import generate_preview
         import tempfile
@@ -660,12 +660,22 @@ class TestAudioSyncRegression(unittest.TestCase):
             }]
         }))
 
-        def fake_run(cmd, **kwargs):
+        captured = {}
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
             with open(cmd[-1], "wb") as f:
                 f.write(b"preview-mp4")
-            return MagicMock(returncode=0, stderr="")
+            proc = MagicMock()
+            proc.pid = 43211
+            proc.returncode = 0
+            proc.stderr = MagicMock()
+            proc.stderr.read.return_value = ""
+            proc.wait.return_value = 0
+            proc.poll.return_value = 0
+            return proc
 
-        mock_throttled.side_effect = fake_run
+        mock_popen.side_effect = fake_popen
 
         with tempfile.TemporaryDirectory() as tmpdir:
             src = os.path.join(tmpdir, "iphone_hdr.mov")
@@ -675,7 +685,7 @@ class TestAudioSyncRegression(unittest.TestCase):
             ok = generate_preview(src, out, target_height=720)
 
         self.assertTrue(ok)
-        cmd = mock_throttled.call_args[0][0]
+        cmd = captured["cmd"]
         vf = cmd[cmd.index("-vf") + 1]
         self.assertIn("zscale=w=-2:h='min(720,ih)':t=linear:npl=100", vf)
         self.assertIn("tonemap=tonemap=hable:desat=0", vf)
@@ -684,6 +694,7 @@ class TestAudioSyncRegression(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-color_trc") + 1], "bt709")
         self.assertEqual(cmd[cmd.index("-colorspace") + 1], "bt709")
         self.assertEqual(cmd[cmd.index("-color_range") + 1], "tv")
+        self.assertEqual(cmd[cmd.index("-c:a") + 1], "aac")
 
     def test_real_ffmpeg_hdr_hlg_card_clip_concat_and_preview_smoke(self):
         """Real-FFmpeg end-to-end smoke test verifying 10-bit HLG -> BT.709 SDR parity across card, clip, concat, and preview."""

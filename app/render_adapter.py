@@ -5,8 +5,9 @@ import subprocess
 import time
 import json
 import logging
+import threading
 from datetime import datetime
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Dict, Any, Optional, List, Tuple, Callable
 
 # Automatically resolve src/ directory for tt_video_editor package
 src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -75,6 +76,29 @@ def update_render_job_status(
 
 CANCELLED_RENDER_JOBS = set()
 RUNNING_PROCESSES: Dict[str, subprocess.Popen] = {}
+ACTIVE_RENDER_JOBS = set()
+_render_state_lock = threading.Lock()
+_on_render_start_hooks: List[Callable[[], None]] = []
+_on_renders_idle_hooks: List[Callable[[], None]] = []
+
+
+def register_render_lifecycle_hooks(
+    on_start: Optional[Callable[[], None]] = None,
+    on_idle: Optional[Callable[[], None]] = None,
+) -> None:
+    """Registers callbacks invoked when a render job starts and when all active render jobs finish."""
+    with _render_state_lock:
+        if on_start is not None and on_start not in _on_render_start_hooks:
+            _on_render_start_hooks.append(on_start)
+        if on_idle is not None and on_idle not in _on_renders_idle_hooks:
+            _on_renders_idle_hooks.append(on_idle)
+
+
+def has_active_renders() -> bool:
+    """Returns True if any render job or render subprocess is currently active."""
+    from app.job_queue import is_render_active
+    with _render_state_lock:
+        return bool(ACTIVE_RENDER_JOBS or RUNNING_PROCESSES or is_render_active())
 
 
 def cancel_render_job(match_id: str, render_id: str, db_repo) -> bool:
@@ -464,6 +488,16 @@ def execute_render_job(
         )
         return
 
+    # Mark render job active and preempt any running preview FFmpeg immediately
+    with _render_state_lock:
+        ACTIVE_RENDER_JOBS.add(render_id)
+        start_hooks = list(_on_render_start_hooks)
+    for hook in start_hooks:
+        try:
+            hook()
+        except Exception as hook_err:
+            logger.warning(f"Render start hook error: {hook_err}")
+
     local_base = getattr(storage_provider, "base_dir", "storage")
     temp_dir = os.path.join(local_base, "temp_render_work", f"{match_id}_{render_id}")
 
@@ -534,7 +568,6 @@ def execute_render_job(
                 )
                 return
             video_input_source = local_input_file
-
         # 1. Inspect Video Stream Information
         update_render_job_status(
             match_id, render_id, db_repo,
@@ -794,10 +827,22 @@ def execute_render_job(
         release_render_slot(render_id)
         CANCELLED_RENDER_JOBS.discard(render_id)
         RUNNING_PROCESSES.pop(render_id, None)
-        if os.path.exists(temp_dir):
+        if temp_dir and os.path.exists(temp_dir):
             try:
                 shutil.rmtree(temp_dir)
             except Exception:
                 pass
             except OSError:
                 pass
+        with _render_state_lock:
+            ACTIVE_RENDER_JOBS.discard(render_id)
+            idle_hooks = (
+                list(_on_renders_idle_hooks)
+                if (not ACTIVE_RENDER_JOBS and not RUNNING_PROCESSES)
+                else []
+            )
+        for hook in idle_hooks:
+            try:
+                hook()
+            except Exception as hook_err:
+                logger.warning(f"Render idle hook error: {hook_err}")
