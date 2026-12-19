@@ -153,10 +153,16 @@ export function App() {
         }
     };
 
-    const handleMatchUpdated = (updatedMatch: Match) => {
-        setCurrentMatch(updatedMatch);
-        setMatches(prev => prev.map(m => m.id === updatedMatch.id ? updatedMatch : m));
-    };
+    const handleMatchUpdated = useCallback((updater: Match | ((prev: Match) => Match)) => {
+        setCurrentMatch(prev => {
+            if (!prev) {
+                return typeof updater === 'function' ? prev : updater;
+            }
+            const next = typeof updater === 'function' ? updater(prev) : updater;
+            setMatches(prevList => prevList.map(m => m.id === next.id ? next : m));
+            return next;
+        });
+    }, []);
 
     if (loading) {
         return (
