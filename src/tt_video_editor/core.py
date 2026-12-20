@@ -1,8 +1,18 @@
 import argparse
+import json
 import sys
 import os
 import subprocess
 import logging
+from tt_video_editor.color_utils import (
+    build_card_video_filter,
+    build_h264_color_bsf,
+    build_hdr_to_sdr_filter,
+    build_overlay_video_filter,
+    build_sdr_clip_video_filter,
+    parse_stream_color_metadata,
+    resolve_output_color_metadata,
+)
 from tt_video_editor.models import Video
 from tt_video_editor.event_manager import (
     load_events,
@@ -79,11 +89,13 @@ def process_video(events, video: Video, args, highlights_only=False):
             text=True,
         )
         width, height = map(int, result.stdout.strip().rstrip(",").split(","))
-    except:
+    except Exception as e:
         print(f"Exception checking resolution: {e}")
         width, height = 1920, 1080  # fallback
 
-    # Detect color space from source video
+    # Detect color space and HDR status from source video via JSON ffprobe
+    color_space, color_trc, color_primaries = "bt709", "bt709", "bt709"
+    is_hdr = False
     try:
         result = sp.run(
             [
@@ -95,21 +107,32 @@ def process_video(events, video: Video, args, highlights_only=False):
                 "-show_entries",
                 "stream=color_space,color_transfer,color_primaries",
                 "-of",
-                "csv=p=0",
+                "json",
                 args.input_file,
             ],
             capture_output=True,
             text=True,
         )
-        parts = result.stdout.strip().rstrip(",").split(",")
-        if len(parts) == 3 and parts[0] != "unknown":
-            color_space, color_trc, color_primaries = parts
-        else:
-            color_space, color_trc, color_primaries = "bt709", "bt709", "bt709"
-    except:
+        data = json.loads(result.stdout)
+        streams = data.get("streams") or []
+        if streams:
+            color_meta = parse_stream_color_metadata(streams[0])
+            color_space = color_meta["color_space"]
+            color_trc = color_meta["color_trc"]
+            color_primaries = color_meta["color_primaries"]
+            is_hdr = color_meta["is_hdr"]
+    except Exception:
         color_space, color_trc, color_primaries = "bt709", "bt709", "bt709"
+        is_hdr = False
 
-    print(f"Generating overlays... (output: {width}x{height} @ {output_fps}fps, color: {color_space}), (highlights_only={highlights_only})")
+    out_primaries, out_trc, out_space = resolve_output_color_metadata(
+        color_primaries, color_trc, color_space, is_hdr=is_hdr
+    )
+    print(
+        f"Generating overlays... (output: {width}x{height} @ {output_fps}fps, "
+        f"source_color: {color_space}/{color_trc}/{color_primaries}, output_color: {out_space}, is_hdr={is_hdr}), "
+        f"(highlights_only={highlights_only})"
+    )
 
     # Encoder selection
     use_cpu = getattr(args, "cpu", False)
@@ -241,6 +264,21 @@ def process_video(events, video: Video, args, highlights_only=False):
     skipped = 0
     start_total = time.time()
 
+    bsf_opt = build_h264_color_bsf(out_primaries, out_trc, out_space, full_range=False)
+    card_vf = build_card_video_filter(width, height, out_space)
+    overlay_filter = build_overlay_video_filter(out_space)
+
+    if is_hdr:
+        base_clip_filter = build_hdr_to_sdr_filter(
+            width=width,
+            height=height,
+            source_color_primaries=color_primaries,
+            source_color_trc=color_trc,
+            source_color_space=color_space,
+        )
+    else:
+        base_clip_filter = build_sdr_clip_video_filter(width, height)
+
     with open(concat_list_path, "w") as f:
         for idx, seg in enumerate(processed_segments):
             seg_output = os.path.join(temp_dir, seg["filename"])
@@ -266,18 +304,22 @@ def process_video(events, video: Video, args, highlights_only=False):
                         "-t",
                         str(seg["duration"]),
                         "-vf",
-                        f"scale={width}:{height}",
+                        card_vf,
                         "-c:v",
                         encoder,
                     ]
                     + encoder_opts
                     + [
+                        "-bsf:v",
+                        bsf_opt,
                         "-color_primaries",
-                        color_primaries,
+                        out_primaries,
                         "-color_trc",
-                        color_trc,
+                        out_trc,
                         "-colorspace",
-                        color_space,
+                        out_space,
+                        "-color_range",
+                        "tv",
                         "-pix_fmt",
                         "yuv420p",
                         "-r",
@@ -286,6 +328,8 @@ def process_video(events, video: Video, args, highlights_only=False):
                         "aac",
                         "-b:a",
                         "192k",
+                        "-ar",
+                        "48000",
                         "-shortest",
                         seg_output,
                     ]
@@ -297,18 +341,32 @@ def process_video(events, video: Video, args, highlights_only=False):
                 print(f"  Done in {elapsed:.1f}s")
             
             elif seg["type"] == "clip":
-                overlay = [
+                has_overlay = not highlights_only and seg.get("overlay") is not None and os.path.exists(seg["overlay"])
+                if has_overlay:
+                    filter_graph = (
+                        f"[0:v]{base_clip_filter}[vscaled];"
+                        f"[1:v]{overlay_filter}[ov];"
+                        f"[vscaled][ov]overlay=0:0[outv]"
+                    )
+                    clip_inputs_and_filter = [
                         "-i",
                         seg["overlay"],
                         "-filter_complex",
-                        f"[0:v][1:v]overlay=0:0,scale={width}:{height}[outv]",
+                        filter_graph,
                         "-map",
                         "[outv]",
                         "-map",
-                        "0:a:0",
-                        "-c:v",
-                        encoder,
-                    ] if (not highlights_only and seg.get("overlay") is not None) else [] 
+                        "0:a:0?",
+                    ]
+                else:
+                    clip_inputs_and_filter = [
+                        "-filter_complex",
+                        f"[0:v]{base_clip_filter}[vscaled]",
+                        "-map",
+                        "[vscaled]",
+                        "-map",
+                        "0:a:0?",
+                    ]
                 cmd = (
                     [
                         "ffmpeg",
@@ -318,14 +376,28 @@ def process_video(events, video: Video, args, highlights_only=False):
                         "-to",
                         str(seg["end"]),
                         "-i",
-                        args.input_file
-                    ] + overlay
+                        args.input_file,
+                    ]
+                    + clip_inputs_and_filter
+                    + ["-c:v", encoder]
                     + encoder_opts
                     + [
+                        "-bsf:v",
+                        bsf_opt,
+                        "-color_primaries",
+                        out_primaries,
+                        "-color_trc",
+                        out_trc,
+                        "-colorspace",
+                        out_space,
+                        "-color_range",
+                        "tv",
                         "-c:a",
                         "aac",
                         "-b:a",
                         "192k",
+                        "-ar",
+                        "48000",
                         "-pix_fmt",
                         "yuv420p",
                         "-r",
@@ -357,15 +429,6 @@ def process_video(events, video: Video, args, highlights_only=False):
     if failed_segments > 0:
         print(f"WARNING: {failed_segments}/{len(processed_segments)} segments failed to render.")
 
-    NCLC_PRIMARIES_MAP = {'bt709': 1, 'bt470m': 4, 'bt470bg': 5, 'smpte170m': 6, 'smpte240m': 7, 'film': 8, 'bt2020': 9, 'smpte428': 10, 'smpte431': 11, 'smpte432': 12}
-    NCLC_TRANSFER_MAP = {'bt709': 1, 'gamma22': 4, 'gamma28': 5, 'smpte170m': 6, 'smpte240m': 7, 'linear': 8, 'log100': 9, 'log316': 10, 'iec61966-2-4': 11, 'bt1361e': 12, 'iec61966-2-1': 13, 'bt2020-10': 14, 'bt2020-12': 15, 'smpte2084': 16, 'arib-std-b67': 18}
-    NCLC_MATRIX_MAP = {'gbr': 0, 'bt709': 1, 'fcc': 4, 'bt470bg': 5, 'smpte170m': 6, 'smpte240m': 7, 'ycgco': 8, 'bt2020nc': 9, 'bt2020c': 10}
-
-    cp = NCLC_PRIMARIES_MAP.get(color_primaries.lower(), 1)
-    ct = NCLC_TRANSFER_MAP.get(color_trc.lower(), 1)
-    cs = NCLC_MATRIX_MAP.get(color_space.lower(), 1)
-    bsf_opt = f"h264_metadata=colour_primaries={cp}:transfer_characteristics={ct}:matrix_coefficients={cs}"
-
     print("Concatenating segments...")
     subprocess.run(
         [
@@ -382,11 +445,15 @@ def process_video(events, video: Video, args, highlights_only=False):
             "-bsf:v",
             bsf_opt,
             "-color_primaries",
-            color_primaries,
+            out_primaries,
             "-color_trc",
-            color_trc,
+            out_trc,
             "-colorspace",
-            color_space,
+            out_space,
+            "-color_range",
+            "tv",
+            "-movflags",
+            "+faststart",
             args.output_file,
         ]
     )

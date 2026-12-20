@@ -102,11 +102,12 @@ class TestGeneratePreviewVideoUtils(unittest.TestCase):
             self.assertIn("-bsf:v", cmd)
             self.assertEqual(
                 cmd[cmd.index("-bsf:v") + 1],
-                "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
+                "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
             )
             self.assertEqual(cmd[cmd.index("-color_primaries") + 1], "bt709")
             self.assertEqual(cmd[cmd.index("-color_trc") + 1], "bt709")
             self.assertEqual(cmd[cmd.index("-colorspace") + 1], "bt709")
+            self.assertEqual(cmd[cmd.index("-color_range") + 1], "tv")
 
             # AAC re-encode instead of stream copy
             self.assertEqual(cmd[cmd.index("-c:a") + 1], "aac")

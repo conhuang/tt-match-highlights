@@ -1,9 +1,20 @@
 import os
+import sys
 import subprocess
 import json
 import logging
 import threading
 from typing import Dict, Any, Tuple, Optional, Callable
+
+src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+if src_dir not in sys.path:
+    sys.path.insert(0, src_dir)
+
+from tt_video_editor.color_utils import (
+    build_h264_color_bsf,
+    build_hdr_to_sdr_filter,
+    parse_stream_color_metadata,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +132,8 @@ def generate_frame_thumbnail(video_path: str, output_path: str, timestamp: float
 def optimize_video_for_faststart(video_path: str, output_path: Optional[str] = None) -> bool:
     """
     Runs FFmpeg with -movflags +faststart -c copy to relocate the moov atom header
-    to the beginning of the file for instant HTML5 web streaming.
+    to the beginning of the file for instant HTML5 web streaming while preserving
+    the original codec and color metadata (including HEVC / HDR / Dolby Vision uploads).
     """
     if not os.path.exists(video_path):
         return False
@@ -135,10 +147,6 @@ def optimize_video_for_faststart(video_path: str, output_path: Optional[str] = N
             "-y",
             "-i", video_path,
             "-c", "copy",
-            "-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
-            "-color_primaries", "bt709",
-            "-color_trc", "bt709",
-            "-colorspace", "bt709",
             "-movflags", "+faststart",
             temp_output
         ]
@@ -166,6 +174,33 @@ def optimize_video_for_faststart(video_path: str, output_path: Optional[str] = N
         return False
 
 
+def _probe_preview_stream_info(video_path: str) -> Dict[str, Any]:
+    """Probes source color/HDR metadata for preview transcoding."""
+    info: Dict[str, Any] = {
+        "color_space": "bt709",
+        "color_trc": "bt709",
+        "color_primaries": "bt709",
+        "is_hdr": False,
+    }
+    try:
+        cmd = [
+            "ffprobe",
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=color_space,color_transfer,color_primaries",
+            "-of", "json",
+            video_path,
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        data = json.loads(result.stdout)
+        streams = data.get("streams") or []
+        if streams:
+            info.update(parse_stream_color_metadata(streams[0]))
+    except Exception as e:
+        logger.warning(f"Preview stream probe error for {video_path}: {e}")
+    return info
+
+
 def generate_preview(
     video_path: str,
     output_path: str,
@@ -174,8 +209,9 @@ def generate_preview(
     active_process_hook: Optional[Callable[[Optional[subprocess.Popen]], None]] = None,
 ) -> bool:
     r"""
-    Downscales a video to target_height (-vf scale=-2:min(target_height\,ih)) using fast encoding
-    with +faststart for smooth HTML5 web playback.
+    Downscales a video to target_height using 8-bit yuv420p H.264 with +faststart
+    for universal HTML5 web playback, tone-mapping HDR / BT.2020 sources to BT.709 SDR
+    so editor previews match rendered output lighting.
     """
     is_url = video_path.startswith("http://") or video_path.startswith("https://")
     if not is_url and not os.path.exists(video_path):
@@ -214,20 +250,35 @@ def generate_preview(
         out_dir = os.path.dirname(output_path)
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
+
+        probe_info = _probe_preview_stream_info(video_path)
+        if probe_info["is_hdr"]:
+            vf = build_hdr_to_sdr_filter(
+                width=-2,
+                height=f"'min({target_height},ih)'",
+                source_color_primaries=probe_info["color_primaries"],
+                source_color_trc=probe_info["color_trc"],
+                source_color_space=probe_info["color_space"],
+            )
+        else:
+            vf = f"scale=-2:min({target_height}\\,ih):out_range=tv,format=yuv420p"
+
+        bsf_opt = build_h264_color_bsf("bt709", "bt709", "bt709", full_range=False)
         cmd = [
             "ffmpeg",
             "-y",
             "-i", video_path,
-            "-vf", f"scale=-2:min({target_height}\\,ih)",
+            "-vf", vf,
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-crf", "22",
             "-pix_fmt", "yuv420p",
             "-threads", threads,
-            "-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
+            "-bsf:v", bsf_opt,
             "-color_primaries", "bt709",
             "-color_trc", "bt709",
             "-colorspace", "bt709",
+            "-color_range", "tv",
             "-c:a", "aac",
             "-b:a", "128k",
             "-movflags", "+faststart",
