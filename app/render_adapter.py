@@ -201,29 +201,40 @@ def probe_video_stream_info(
     output_fps = None
     color_space, color_trc, color_primaries = "bt709", "bt709", "bt709"
     is_hdr = False
+    audio_map: Optional[str] = "0:a:0?"
 
     try:
+        from app.video_utils import select_safe_audio_map
+
         cmd_fps = [
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=r_frame_rate,width,height,color_space,color_transfer,color_primaries",
+            "ffprobe", "-v", "error",
+            "-show_entries", "stream=codec_type,codec_name,codec_tag_string,r_frame_rate,width,height,color_space,color_transfer,color_primaries",
             "-of", "json", video_source_path
         ]
         res_fps = subprocess.run(cmd_fps, capture_output=True, text=True)
         data_fps = json.loads(res_fps.stdout)
-        if "streams" in data_fps and data_fps["streams"]:
-            st = data_fps["streams"][0]
-            if st.get("width") and st.get("height"):
-                orig_width, orig_height = int(st["width"]), int(st["height"])
-            if "r_frame_rate" in st:
-                num, den = map(float, st["r_frame_rate"].split("/"))
+        streams = data_fps.get("streams") or []
+        video_st = None
+        for s in streams:
+            ctype = s.get("codec_type")
+            if ctype == "video" or ctype is None:
+                video_st = s
+                break
+        if video_st:
+            if video_st.get("width") and video_st.get("height"):
+                orig_width, orig_height = int(video_st["width"]), int(video_st["height"])
+            if "r_frame_rate" in video_st:
+                num, den = map(float, video_st["r_frame_rate"].split("/"))
                 fps = num / den if den != 0 else 0
                 if fps > 0:
                     output_fps = str(fps)
-            color_meta = parse_stream_color_metadata(st)
+            color_meta = parse_stream_color_metadata(video_st)
             color_space = color_meta["color_space"]
             color_trc = color_meta["color_trc"]
             color_primaries = color_meta["color_primaries"]
             is_hdr = color_meta["is_hdr"]
+        if any(s.get("codec_type") == "audio" for s in streams):
+            audio_map = select_safe_audio_map(streams)
     except Exception as e:
         logger.warning(f"ffprobe stream inspection error: {e}")
 
@@ -249,7 +260,8 @@ def probe_video_stream_info(
         "color_space": color_space,
         "color_trc": color_trc,
         "color_primaries": color_primaries,
-        "is_hdr": is_hdr
+        "is_hdr": is_hdr,
+        "audio_map": audio_map,
     }
 
 
@@ -307,6 +319,7 @@ def build_ffmpeg_clip_cmd(
     output_fps: str,
     output_path: str,
     is_hdr: bool = False,
+    audio_map: Optional[str] = "0:a:0?",
 ) -> List[str]:
     """Constructs FFmpeg command list for rendering a rally video clip segment with optional HDR tone-mapping."""
     http_opts: List[str] = []
@@ -334,7 +347,8 @@ def build_ffmpeg_clip_cmd(
     else:
         base_video_filter = build_sdr_clip_video_filter(width, height)
 
-    if overlay_path and os.path.exists(overlay_path):
+    has_overlay = bool(overlay_path and os.path.exists(overlay_path))
+    if has_overlay:
         overlay_filter = build_overlay_video_filter(out_space)
         filter_graph = (
             f"[0:v]{base_video_filter}[vscaled];"
@@ -343,10 +357,21 @@ def build_ffmpeg_clip_cmd(
         )
         map_v = "[outv]"
         inputs = http_opts + ["-i", video_input_source, "-i", overlay_path]
+        next_input_idx = 2
     else:
         filter_graph = f"[0:v]{base_video_filter}[vscaled]"
         map_v = "[vscaled]"
         inputs = http_opts + ["-i", video_input_source]
+        next_input_idx = 1
+
+    extra_output_flags: List[str] = []
+    if audio_map:
+        effective_audio_map = audio_map
+    else:
+        # Source has only unsupported audio (e.g. apac-only); synthesize silent stereo AAC for concat parity
+        inputs = inputs + ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+        effective_audio_map = f"{next_input_idx}:a:0"
+        extra_output_flags.append("-shortest")
 
     bsf_opt = build_h264_color_bsf(out_primaries, out_trc, out_space, full_range=False)
 
@@ -357,7 +382,7 @@ def build_ffmpeg_clip_cmd(
     ] + inputs + [
         "-filter_complex", filter_graph,
         "-map", map_v,
-        "-map", "0:a:0?",
+        "-map", effective_audio_map,
         "-c:v", encoder
     ] + encoder_opts + [
         "-bsf:v", bsf_opt,
@@ -367,7 +392,8 @@ def build_ffmpeg_clip_cmd(
         "-color_range", "tv",
         "-pix_fmt", "yuv420p",
         "-r", output_fps,
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+    ] + extra_output_flags + [
         output_path
     ]
 
@@ -587,6 +613,7 @@ def execute_render_job(
         color_trc = stream_info["color_trc"]
         color_primaries = stream_info["color_primaries"]
         is_hdr = bool(stream_info.get("is_hdr", False))
+        audio_map = stream_info.get("audio_map", "0:a:0?")
         if is_hdr:
             logger.info(
                 f"HDR source detected ({color_primaries}/{color_trc}/{color_space}) for match {match_id}; "
@@ -759,6 +786,7 @@ def execute_render_job(
                         output_fps=output_fps,
                         output_path=seg_output,
                         is_hdr=is_hdr,
+                        audio_map=audio_map,
                     )
                     run_cancellable_cmd(cmd, render_id)
 

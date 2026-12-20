@@ -26,12 +26,23 @@ export async function verifyAuthToken(token: string): Promise<any> {
     return response.json();
 }
 
+interface ApiError extends Error {
+    status?: number;
+}
+
+async function buildApiError(response: Response, fallbackMessage: string): Promise<ApiError> {
+    const errData = await response.json().catch(() => ({}));
+    const err: ApiError = new Error(errData?.detail || fallbackMessage);
+    err.status = response.status;
+    return err;
+}
+
 export async function fetchMatches(): Promise<Match[]> {
     const response = await fetch('/api/matches', {
         headers: { ...getAuthHeaders() }
     });
     if (!response.ok) {
-        throw new Error('Failed to fetch matches.');
+        throw await buildApiError(response, 'Failed to fetch matches.');
     }
     return response.json();
 }
@@ -42,7 +53,7 @@ export async function fetchMatch(matchId: string, options?: { refreshUrls?: bool
         headers: { ...getAuthHeaders() }
     });
     if (!response.ok) {
-        throw new Error('Failed to load match details.');
+        throw await buildApiError(response, 'Failed to load match details.');
     }
     return response.json();
 }

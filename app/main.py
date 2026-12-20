@@ -796,6 +796,7 @@ def _run_match_previews(match_id: str, local_file_hint: Optional[str] = None) ->
 
             # Generate 720p if missing and source is > 720
             new_720_filename = None
+            generated_720 = False
             if not has_720 and src_height > 720:
                 if run_cancel_event.is_set() or has_active_renders():
                     logger.info(f"Preempted preview generation for {match_id} before 720p: render job active.")
@@ -812,9 +813,12 @@ def _run_match_previews(match_id: str, local_file_hint: Optional[str] = None) ->
                     return "preempted"
                 if generated_720:
                     new_720_filename = f"{user_prefix}/{match_id}_720p.mp4"
-                    storage.upload_file(preview_720_local, f"previews/{new_720_filename}")
-                    db.update_match_previews(match_id, preview_720=new_720_filename)
-                    has_720 = True
+                    if storage.upload_file(preview_720_local, f"previews/{new_720_filename}"):
+                        db.update_match_previews(match_id, preview_720=new_720_filename)
+                        has_720 = True
+                    else:
+                        logger.warning(f"Failed to upload 720p preview for match {match_id}; skipping DB update.")
+                        new_720_filename = None
 
             # Generate 480p if missing
             new_480_filename = None
@@ -822,7 +826,18 @@ def _run_match_previews(match_id: str, local_file_hint: Optional[str] = None) ->
                 if run_cancel_event.is_set() or has_active_renders():
                     logger.info(f"Preempted preview generation for {match_id} before 480p: render job active.")
                     return "preempted"
-                input_for_480 = preview_720_local if (has_720 and os.path.exists(preview_720_local)) else video_input
+                if generated_720 and os.path.exists(preview_720_local):
+                    input_for_480 = preview_720_local
+                elif not (local_file_hint and os.path.exists(local_file_hint)) and (
+                    isinstance(storage, S3StorageProvider) or os.getenv("STORAGE_TYPE") == "s3"
+                ) and not generated_720 and not has_720 and src_height > 720:
+                    # 720p transcode failed after potentially spending significant time; invalidate cache & refresh S3 URL
+                    invalidate = getattr(storage, "invalidate_url_cache", None)
+                    if callable(invalidate):
+                        invalidate(remote_video)
+                    input_for_480 = storage.get_download_url(remote_video, expiration=7200) or video_input
+                else:
+                    input_for_480 = video_input
                 generated_480 = generate_preview(
                     input_for_480,
                     preview_480_local,
@@ -835,9 +850,12 @@ def _run_match_previews(match_id: str, local_file_hint: Optional[str] = None) ->
                     return "preempted"
                 if generated_480:
                     new_480_filename = f"{user_prefix}/{match_id}_480p.mp4"
-                    storage.upload_file(preview_480_local, f"previews/{new_480_filename}")
-                    db.update_match_previews(match_id, preview_480=new_480_filename)
-                    has_480 = True
+                    if storage.upload_file(preview_480_local, f"previews/{new_480_filename}"):
+                        db.update_match_previews(match_id, preview_480=new_480_filename)
+                        has_480 = True
+                    else:
+                        logger.warning(f"Failed to upload 480p preview for match {match_id}; skipping DB update.")
+                        new_480_filename = None
 
             if new_720_filename or new_480_filename:
                 logger.info(f"Generated previews for match {match_id}: 720p={new_720_filename}, 480p={new_480_filename}")
@@ -889,29 +907,45 @@ register_render_lifecycle_hooks(
 
 
 def process_post_upload_tasks(match_id: str, remote_path: str, local_file_path: str):
-    """Background task to run FastStart optimization and extract video metadata asynchronously."""
+    """
+    Background task to extract video metadata, run FastStart optimization (in local mode
+    or when ENABLE_S3_FASTSTART=true), and generate browser-playable previews asynchronously.
+    Skipping raw S3 downloads by default protects small instances (e.g. t4g.small) from
+    multi-GB disk spikes since editing uses FastStart MP4 previews and renders stream from S3.
+    """
     from app.storage import S3StorageProvider
     from app.video_utils import extract_video_metadata, optimize_video_for_faststart
     from app.job_queue import post_upload_semaphore
 
     is_s3 = isinstance(storage, S3StorageProvider) or os.getenv("STORAGE_TYPE") == "s3"
+    enable_s3_faststart = os.getenv("ENABLE_S3_FASTSTART", "false").strip().lower() in ("true", "1", "yes")
     downloaded_s3_file = False
 
     with post_upload_semaphore:
         try:
+            probe_target = None
+            preview_hint = None
+
             if is_s3:
-                parent_dir = os.path.dirname(local_file_path)
-                if parent_dir:
-                    os.makedirs(parent_dir, exist_ok=True)
-                downloaded_s3_file = True
-                if storage.download_file(remote_path, local_file_path):
-                    if optimize_video_for_faststart(local_file_path):
-                        storage.upload_file(local_file_path, remote_path)
+                if enable_s3_faststart:
+                    parent_dir = os.path.dirname(local_file_path)
+                    if parent_dir:
+                        os.makedirs(parent_dir, exist_ok=True)
+                    downloaded_s3_file = True
+                    if storage.download_file(remote_path, local_file_path):
+                        if optimize_video_for_faststart(local_file_path):
+                            storage.upload_file(local_file_path, remote_path)
+                        probe_target = local_file_path
+                        preview_hint = local_file_path
+                else:
+                    probe_target = storage.get_download_url(remote_path, expiration=3600)
             elif os.path.exists(local_file_path):
                 optimize_video_for_faststart(local_file_path)
+                probe_target = local_file_path
+                preview_hint = local_file_path
 
-            if os.path.exists(local_file_path):
-                meta = extract_video_metadata(local_file_path)
+            if probe_target:
+                meta = extract_video_metadata(probe_target)
                 if meta and any(meta.get(k) is not None for k in ("fps", "duration", "width", "height")):
                     db.update_match_metadata(
                         match_id,
@@ -921,13 +955,17 @@ def process_post_upload_tasks(match_id: str, remote_path: str, local_file_path: 
                         height=meta.get("height"),
                     )
 
-            # Ensure 720p and 480p previews are generated synchronously before S3 temp cleanup
-            ensure_match_previews(match_id, local_file_hint=local_file_path)
+            # Ensure 720p and 480p previews are generated before any S3 temp cleanup
+            ensure_match_previews(match_id, local_file_hint=preview_hint)
         except Exception as e:
             logger.error(f"Background post-processing failed for match {match_id}: {e}")
         finally:
             if is_s3 and downloaded_s3_file:
-                for temp_path in (local_file_path, f"{local_file_path}.faststart.mp4"):
+                for temp_path in (
+                    local_file_path,
+                    f"{local_file_path}.faststart.mp4",
+                    f"{local_file_path}.faststart.mov",
+                ):
                     try:
                         if temp_path and os.path.exists(temp_path):
                             os.remove(temp_path)

@@ -21,9 +21,18 @@ export function App() {
         }
     };
 
+    const POST_LOGIN_REDIRECT_KEY = 'post_login_redirect';
+
+    const saveRedirectIfDeepLink = (path: string) => {
+        if (path.startsWith('/matches/') && path.length > '/matches/'.length) {
+            sessionStorage.setItem(POST_LOGIN_REDIRECT_KEY, path);
+        }
+    };
+
     const handleLogout = () => {
         sessionStorage.removeItem('beta_id_token');
         localStorage.removeItem('beta_id_token');
+        sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
         setNeedsAuth(true);
         setCurrentMatch(null);
         setMatches([]);
@@ -34,12 +43,13 @@ export function App() {
         const path = window.location.pathname;
 
         if (needsAuth) {
+            saveRedirectIfDeepLink(path);
             if (path !== '/login') navigateTo('/login');
             return;
         }
 
         if (path.startsWith('/matches/')) {
-            const matchId = path.split('/matches/')[1];
+            const matchId = path.split('/matches/')[1]?.split('/')[0];
             if (matchId) {
                 try {
                     const match = await fetchMatch(matchId);
@@ -48,7 +58,15 @@ export function App() {
                     return;
                 } catch (err: any) {
                     console.error('Failed to load deep-linked match:', err);
-                    if (err.message && (err.message.includes('Authentication required') || err.message.includes('Access Denied'))) {
+                    const msg = String(err?.message || '').toLowerCase();
+                    if (
+                        err?.status === 401
+                        || err?.status === 403
+                        || msg.includes('authentication required')
+                        || msg.includes('access denied')
+                        || msg.includes('expired')
+                    ) {
+                        saveRedirectIfDeepLink(path);
                         setNeedsAuth(true);
                         navigateTo('/login');
                         return;
@@ -68,6 +86,7 @@ export function App() {
     }, [needsAuth]);
 
     const loadMatchesList = useCallback(async () => {
+        const initialPath = window.location.pathname;
         try {
             const data = await fetchMatches();
             setMatches(data);
@@ -78,19 +97,25 @@ export function App() {
             if (path === '/' || path === '/login') {
                 navigateTo('/matches');
             } else if (path.startsWith('/matches/')) {
-                const matchId = path.split('/matches/')[1];
+                const matchId = path.split('/matches/')[1]?.split('/')[0];
                 if (matchId) {
                     try {
                         const fullMatch = await fetchMatch(matchId);
                         setCurrentMatch(fullMatch);
                     } catch (e) {
                         const match = data.find(m => m.id === matchId);
-                        if (match) setCurrentMatch(match);
+                        if (match) {
+                            setCurrentMatch(match);
+                        } else {
+                            setCurrentMatch(null);
+                            navigateTo('/matches');
+                        }
                     }
                 }
             }
         } catch (err: any) {
             console.error('Failed to load matches:', err);
+            saveRedirectIfDeepLink(initialPath);
             setNeedsAuth(true);
             navigateTo('/login');
         } finally {
@@ -117,7 +142,12 @@ export function App() {
             setAuthError(null);
             await verifyAuthToken(idToken);
             setNeedsAuth(false);
-            navigateTo('/matches');
+            const savedRedirect = sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
+            sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+            const targetPath = (savedRedirect && savedRedirect.startsWith('/matches/'))
+                ? savedRedirect
+                : '/matches';
+            navigateTo(targetPath);
             await loadMatchesList();
         } catch (err: any) {
             setAuthError(err.message || 'Access Denied: Your email is not authorized for this Beta.');
