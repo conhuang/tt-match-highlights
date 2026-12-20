@@ -218,20 +218,27 @@ class TestHEVCMovFFmpegIntegration(unittest.TestCase):
     def _create_10bit_hevc_mov(self, filename: str, hdr_hlg: bool = False) -> str:
         """Creates a short synthetic 1080p 10-bit HEVC .mov with AAC + extra multichannel audio and moov at end."""
         out_path = os.path.join(self.tmpdir, filename)
+        video_src = "testsrc2=size=1920x1080:rate=30:duration=1"
+        x265_params = "log-level=error"
+        if hdr_hlg:
+            video_src += ",format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv"
+            x265_params += ":colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc"
+
         cmd = [
             "ffmpeg", "-y",
-            "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=1",
+            "-f", "lavfi", "-i", video_src,
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
             "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000:duration=1",
             "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
             "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1",
-            "-x265-params", "log-level=error",
+            "-x265-params", x265_params,
         ]
         if hdr_hlg:
             cmd.extend([
                 "-color_primaries", "bt2020",
                 "-color_trc", "arib-std-b67",
                 "-colorspace", "bt2020nc",
+                "-color_range", "tv",
             ])
         cmd.extend([
             "-c:a:0", "aac", "-ac:a:0", "2",
