@@ -97,6 +97,115 @@ class TestProbeMediaStreams(unittest.TestCase):
         self.assertEqual(info["video_codec"], "hevc")
         self.assertIsNone(info["audio_map"])
 
+    def test_preview_ffmpeg_preset_defaults_to_superfast_and_validates_env(self):
+        from app.video_utils import _get_preview_ffmpeg_preset
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PREVIEW_FFMPEG_PRESET", None)
+            self.assertEqual(_get_preview_ffmpeg_preset(), "superfast")
+        with patch.dict(os.environ, {"PREVIEW_FFMPEG_PRESET": "ultrafast"}):
+            self.assertEqual(_get_preview_ffmpeg_preset(), "ultrafast")
+        with patch.dict(os.environ, {"PREVIEW_FFMPEG_PRESET": "invalid_preset"}):
+            self.assertEqual(_get_preview_ffmpeg_preset(), "superfast")
+
+    @patch("app.video_utils.subprocess.run")
+    @patch("app.video_utils.os.path.exists", return_value=True)
+    def test_extracts_hdr_metadata_and_skips_empty_codec_audio(self, _mock_exists, mock_run):
+        mock_run.return_value = MagicMock(
+            stdout=json.dumps({
+                "streams": [
+                    {
+                        "codec_type": "video",
+                        "codec_name": "hevc",
+                        "color_space": "bt2020nc",
+                        "color_transfer": "arib-std-b67",
+                        "color_primaries": "bt2020",
+                    },
+                    {"codec_type": "audio", "codec_name": "", "codec_tag_string": "apac"},
+                    {"codec_type": "audio", "codec_name": "aac", "codec_tag_string": "mp4a"},
+                ]
+            })
+        )
+        info = probe_media_streams("/tmp/iphone_hdr.mov")
+        self.assertEqual(info["video_codec"], "hevc")
+        self.assertTrue(info["is_hdr"])
+        self.assertEqual(info["color_primaries"], "bt2020")
+        self.assertEqual(info["color_trc"], "arib-std-b67")
+        self.assertEqual(info["color_space"], "bt2020nc")
+        self.assertEqual(info["audio_map"], "0:a:1?")
+
+    @patch("app.video_utils.subprocess.Popen")
+    @patch("app.video_utils._probe_preview_stream_info")
+    def test_generate_preview_adds_http_reconnect_flags_for_remote_urls(self, mock_probe, mock_popen):
+        mock_probe.return_value = {
+            "video_codec": "hevc",
+            "audio_map": "0:a:0?",
+            "has_audio": True,
+            "color_space": "bt709",
+            "color_trc": "bt709",
+            "color_primaries": "bt709",
+            "is_hdr": False,
+        }
+        captured = {}
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = cmd
+            with open(cmd[-1], "wb") as f:
+                f.write(b"mp4")
+            proc = MagicMock()
+            proc.pid = 12345
+            proc.returncode = 0
+            proc.stderr = MagicMock()
+            proc.stderr.read.return_value = ""
+            proc.wait.return_value = 0
+            return proc
+
+        mock_popen.side_effect = fake_popen
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out = os.path.join(tmpdir, "out.mp4")
+            ok = generate_preview("https://s3.example.com/uploads/test.mov?sig=1", out, target_height=480)
+        self.assertTrue(ok)
+        cmd = captured["cmd"]
+        i_idx = cmd.index("-i")
+        self.assertIn("-reconnect", cmd[:i_idx])
+        self.assertIn("-reconnect_streamed", cmd[:i_idx])
+        self.assertIn("-multiple_requests", cmd[:i_idx])
+
+    @patch("app.render_adapter.subprocess.run")
+    def test_render_adapter_skips_apac_and_handles_apac_only_clips(self, mock_run):
+        from app.render_adapter import build_ffmpeg_clip_cmd, probe_video_stream_info
+
+        mock_run.return_value = MagicMock(
+            stdout=json.dumps({
+                "streams": [
+                    {"codec_type": "video", "width": 1920, "height": 1080, "r_frame_rate": "60/1"},
+                    {"codec_type": "audio", "codec_name": "none", "codec_tag_string": "apac"},
+                    {"codec_type": "audio", "codec_name": "aac", "codec_tag_string": "mp4a"},
+                ]
+            })
+        )
+        info = probe_video_stream_info("/tmp/iphone.mov")
+        self.assertEqual(info["audio_map"], "0:a:1?")
+
+        cmd_aac = build_ffmpeg_clip_cmd(
+            start_time=1.0, end_time=5.0, video_input_source="/tmp/iphone.mov", overlay_path=None,
+            width=1920, height=1080, encoder="libx264", encoder_opts=["-preset", "superfast"],
+            color_primaries="bt709", color_trc="bt709", color_space="bt709",
+            output_fps="60.0", output_path="/tmp/out.mp4", audio_map=info["audio_map"],
+        )
+        self.assertIn("0:a:1?", cmd_aac)
+
+        # apac-only source falls back to silent anullsrc for concat stream parity
+        cmd_silent = build_ffmpeg_clip_cmd(
+            start_time=1.0, end_time=5.0, video_input_source="/tmp/apac_only.mov", overlay_path=None,
+            width=1920, height=1080, encoder="libx264", encoder_opts=["-preset", "superfast"],
+            color_primaries="bt709", color_trc="bt709", color_space="bt709",
+            output_fps="60.0", output_path="/tmp/out.mp4", audio_map=None,
+        )
+        self.assertIn("anullsrc=channel_layout=stereo:sample_rate=48000", cmd_silent)
+        self.assertIn("1:a:0", cmd_silent)
+        self.assertIn("-shortest", cmd_silent)
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
 class TestHEVCMovFFmpegIntegration(unittest.TestCase):
@@ -106,7 +215,7 @@ class TestHEVCMovFFmpegIntegration(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _create_10bit_hevc_mov(self, filename: str) -> str:
+    def _create_10bit_hevc_mov(self, filename: str, hdr_hlg: bool = False) -> str:
         """Creates a short synthetic 1080p 10-bit HEVC .mov with AAC + extra multichannel audio and moov at end."""
         out_path = os.path.join(self.tmpdir, filename)
         cmd = [
@@ -117,17 +226,25 @@ class TestHEVCMovFFmpegIntegration(unittest.TestCase):
             "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
             "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1",
             "-x265-params", "log-level=error",
+        ]
+        if hdr_hlg:
+            cmd.extend([
+                "-color_primaries", "bt2020",
+                "-color_trc", "arib-std-b67",
+                "-colorspace", "bt2020nc",
+            ])
+        cmd.extend([
             "-c:a:0", "aac", "-ac:a:0", "2",
             "-c:a:1", "aac", "-ac:a:1", "4",
             out_path,
-        ]
+        ])
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             self.skipTest(f"libx265 10-bit not supported in this ffmpeg build: {res.stderr}")
         return out_path
 
-    def test_faststart_and_preview_on_10bit_hevc_mov(self):
-        mov_path = self._create_10bit_hevc_mov("iphone_10bit_hdr.mov")
+    def test_faststart_and_preview_on_10bit_hevc_hlg_hdr_mov(self):
+        mov_path = self._create_10bit_hevc_mov("iphone_10bit_hlg_hdr.mov", hdr_hlg=True)
 
         # Confirm moov starts after mdat in raw recording
         raw_boxes = dict(_find_top_level_boxes(mov_path))
@@ -135,12 +252,18 @@ class TestHEVCMovFFmpegIntegration(unittest.TestCase):
         self.assertIn("mdat", raw_boxes)
         self.assertGreater(raw_boxes["moov"], raw_boxes["mdat"])
 
-        # 1. FastStart optimization must succeed on HEVC .mov (not crash with h264_metadata)
+        # Confirm probe_media_streams detects HDR HLG + safe AAC audio map
+        probed = probe_media_streams(mov_path)
+        self.assertTrue(probed["is_hdr"])
+        self.assertEqual(probed["color_trc"], "arib-std-b67")
+        self.assertEqual(probed["audio_map"], "0:a:0?")
+
+        # 1. FastStart optimization must succeed on HEVC HDR .mov
         self.assertTrue(optimize_video_for_faststart(mov_path))
         opt_boxes = dict(_find_top_level_boxes(mov_path))
         self.assertLess(opt_boxes["moov"], opt_boxes["mdat"])
 
-        # 2. Preview generation must output browser-playable 8-bit yuv420p H.264 + stereo AAC + faststart
+        # 2. Preview generation must tone-map HLG HDR -> browser-playable 8-bit yuv420p BT.709 H.264 + stereo AAC + faststart
         preview_480 = os.path.join(self.tmpdir, "preview_480p.mp4")
         self.assertTrue(generate_preview(mov_path, preview_480, target_height=480))
 
@@ -151,6 +274,8 @@ class TestHEVCMovFFmpegIntegration(unittest.TestCase):
         self.assertEqual(video_streams[0]["codec_name"], "h264")
         self.assertEqual(video_streams[0]["pix_fmt"], "yuv420p")
         self.assertEqual(video_streams[0]["height"], 480)
+        self.assertEqual(video_streams[0].get("color_primaries"), "bt709")
+        self.assertEqual(video_streams[0].get("color_transfer"), "bt709")
         self.assertEqual(len(audio_streams), 1)
         self.assertEqual(audio_streams[0]["codec_name"], "aac")
         self.assertEqual(audio_streams[0]["channels"], 2)

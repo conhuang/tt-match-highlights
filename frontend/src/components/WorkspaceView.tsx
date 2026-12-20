@@ -7,15 +7,41 @@ import { SidebarLogs } from './SidebarLogs';
 import { RenderHistory } from './RenderHistory';
 import { MatchStatsView } from './MatchStatsView';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
-import { fetchMatch, saveMatchEvents, updateMatch, createRenderJob, fetchMatchRenders, deleteRenderJob, cancelRenderJob } from '../services/api';
+import {
+    fetchMatch,
+    saveMatchEvents,
+    updateMatch,
+    createRenderJob,
+    fetchMatchRenders,
+    deleteRenderJob,
+    cancelRenderJob
+} from '../services/api';
 import { RenderOptionsForm } from './RenderOptionsForm';
 import { FirstServerCard } from './FirstServerCard';
+
+const AUTOSAVE_DEBOUNCE_MS = 400;
+const VIDEO_RECOVERY_COOLDOWN_MS = 15000;
+const MAX_VIDEO_RECOVERY_ATTEMPTS = 2;
 
 interface WorkspaceViewProps {
     currentMatch: Match;
     onBack: () => void;
-    onMatchUpdated: (updatedMatch: Match) => void;
+    onMatchUpdated: (updater: Match | ((prev: Match) => Match), targetMatchId?: string) => void;
     onLogout?: () => void;
+}
+
+function mergeMatchPreservingUrls(prev: Match, partial: Match): Match {
+    return {
+        ...prev,
+        ...partial,
+        video_url: partial.video_url || prev.video_url,
+        preview_video_url: partial.preview_video_url || prev.preview_video_url,
+        preview_resolutions: partial.preview_resolutions || prev.preview_resolutions,
+        rendered_video_url: partial.rendered_video_url || prev.rendered_video_url,
+        renders: partial.renders?.length && partial.renders.some(r => r.video_url)
+            ? partial.renders
+            : prev.renders
+    };
 }
 
 export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
@@ -28,25 +54,27 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     const [pendingStartTime, setPendingStartTime] = useState<number | null>(null);
     const [isRenderingJob, setIsRenderingJob] = useState<boolean>(false);
 
-    // Available resolution options
-    const availableResolutions = useMemo(() => {
-        const list: { id: string; label: string; url: string }[] = [];
-        const resMap = currentMatch.preview_resolutions || {};
+    // Derive primitive URL strings so useMemo only recomputes when an actual URL string changes
+    const url480 = currentMatch.preview_resolutions?.['480p'] || `/api/matches/${currentMatch.id}/preview?res=480p`;
+    const url720 = currentMatch.preview_resolutions?.['720p'] || currentMatch.preview_video_url || `/api/matches/${currentMatch.id}/preview?res=720p`;
+    const urlOrig = currentMatch.preview_resolutions?.['original'] || currentMatch.video_url || `/api/matches/${currentMatch.id}/stream`;
 
-        // 480p low-bandwidth preview
-        const url480 = resMap['480p'] || `/api/matches/${currentMatch.id}/preview?res=480p`;
-        list.push({ id: '480p', label: '480p', url: url480 });
+    const availableResolutions = useMemo(() => [
+        { id: '480p', label: '480p', url: url480 },
+        { id: '720p', label: '720p', url: url720 },
+        { id: 'original', label: 'Original', url: urlOrig }
+    ], [url480, url720, urlOrig]);
 
-        // 720p HD balanced preview
-        const url720 = resMap['720p'] || currentMatch.preview_video_url || `/api/matches/${currentMatch.id}/preview?res=720p`;
-        list.push({ id: '720p', label: '720p', url: url720 });
-
-        // Original raw source
-        const urlOrig = resMap['original'] || currentMatch.video_url || `/api/matches/${currentMatch.id}/stream`;
-        list.push({ id: 'original', label: 'Original', url: urlOrig });
-
-        return list;
-    }, [currentMatch.id, currentMatch.preview_resolutions, currentMatch.preview_video_url, currentMatch.video_url]);
+    const resolutionUrlMapRef = useRef<Record<string, string>>({
+        '480p': url480,
+        '720p': url720,
+        original: urlOrig
+    });
+    resolutionUrlMapRef.current = {
+        '480p': url480,
+        '720p': url720,
+        original: urlOrig
+    };
 
     const [selectedResolution, setSelectedResolution] = useState<string>(() => {
         return localStorage.getItem('tt_preferred_resolution') || '720p';
@@ -54,35 +82,119 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     const [pendingSeekTime, setPendingSeekTime] = useState<number | null>(null);
     const [wasPlaying, setWasPlaying] = useState<boolean>(false);
 
-    // Default video URL (match selected resolution)
-    const defaultPreviewUrl = useMemo(() => {
-        const target = availableResolutions.find(r => r.id === selectedResolution);
-        return target ? target.url : (currentMatch.preview_video_url || currentMatch.video_url || `/api/matches/${currentMatch.id}/preview`);
-    }, [availableResolutions, selectedResolution, currentMatch.preview_video_url, currentMatch.video_url, currentMatch.id]);
+    const resolveUrlForResolution = useCallback((resId: string) => {
+        return resolutionUrlMapRef.current[resId] || resolutionUrlMapRef.current['720p'] || resolutionUrlMapRef.current.original;
+    }, []);
 
-    const [activeVideoSrc, setActiveVideoSrc] = useState<string>(defaultPreviewUrl);
+    const [activeVideoSrc, setActiveVideoSrc] = useState<string>(() => resolveUrlForResolution(selectedResolution));
     const [activePreviewUrl, setActivePreviewUrl] = useState<string | null>(null);
-    const loadedMatchIdRef = useRef<string>(currentMatch.id);
-    const loadedSourceKeyRef = useRef<string>(
-        `${currentMatch.id}:${currentMatch.video_filename || ''}:${selectedResolution}`
-    );
+    const [activePreviewRenderId, setActivePreviewRenderId] = useState<string | null>(null);
 
+    // Keep activeVideoSrc strictly keyed on semantic identity (match.id, video_filename, selectedResolution, activePreviewUrl)
+    // so event autosaves or render status updates never reload or seek-reset the video element.
     useEffect(() => {
-        const nextSourceKey = `${currentMatch.id}:${currentMatch.video_filename || ''}:${selectedResolution}`;
+        if (activePreviewUrl) {
+            setActiveVideoSrc(activePreviewUrl);
+        } else {
+            setActiveVideoSrc(resolveUrlForResolution(selectedResolution));
+        }
+    }, [currentMatch.id, currentMatch.video_filename, selectedResolution, activePreviewUrl, resolveUrlForResolution]);
 
-        if (loadedMatchIdRef.current !== currentMatch.id) {
-            loadedMatchIdRef.current = currentMatch.id;
-            loadedSourceKeyRef.current = nextSourceKey;
-            setActivePreviewUrl(null);
-            setActiveVideoSrc(defaultPreviewUrl);
-            return;
+    // Track expired pre-signed URL recovery attempts to prevent infinite retry loops
+    const videoRecoveryRef = useRef<{ attempts: number; lastAttemptAt: number; inFlight: boolean }>({
+        attempts: 0,
+        lastAttemptAt: 0,
+        inFlight: false
+    });
+
+    const handleVideoCanPlay = useCallback(() => {
+        videoRecoveryRef.current.attempts = 0;
+    }, []);
+
+    const mergeRefreshedVideoFields = useCallback((prev: Match, refreshed: Match): Match => {
+        if (prev.id !== refreshed.id) return prev;
+        return {
+            ...prev,
+            video_url: refreshed.video_url ?? prev.video_url,
+            preview_video_url: refreshed.preview_video_url ?? prev.preview_video_url,
+            preview_video_filename: refreshed.preview_video_filename ?? prev.preview_video_filename,
+            preview_video_480p_filename: refreshed.preview_video_480p_filename ?? prev.preview_video_480p_filename,
+            preview_resolutions: refreshed.preview_resolutions ?? prev.preview_resolutions,
+            rendered_video_url: refreshed.rendered_video_url ?? prev.rendered_video_url,
+            renders: prev.renders?.map(r => {
+                const updatedRender = refreshed.renders?.find(rr => rr.id === r.id);
+                return updatedRender?.video_url ? { ...r, video_url: updatedRender.video_url } : r;
+            }) || refreshed.renders || []
+        };
+    }, []);
+
+    const handleVideoError = useCallback(async (e: React.SyntheticEvent<HTMLVideoElement>): Promise<boolean> => {
+        const video = e.currentTarget;
+        const now = Date.now();
+        const tracker = videoRecoveryRef.current;
+
+        if (tracker.inFlight) return false;
+        if (tracker.attempts >= MAX_VIDEO_RECOVERY_ATTEMPTS && (now - tracker.lastAttemptAt) < VIDEO_RECOVERY_COOLDOWN_MS) {
+            return false;
+        }
+        if ((now - tracker.lastAttemptAt) >= VIDEO_RECOVERY_COOLDOWN_MS) {
+            tracker.attempts = 0;
         }
 
-        if (!activePreviewUrl && loadedSourceKeyRef.current !== nextSourceKey) {
-            loadedSourceKeyRef.current = nextSourceKey;
-            setActiveVideoSrc(defaultPreviewUrl);
+        tracker.inFlight = true;
+        tracker.attempts += 1;
+        tracker.lastAttemptAt = now;
+
+        const targetMatchId = currentMatch.id;
+        const resumeTime = !isNaN(video.currentTime) ? video.currentTime : 0;
+        const shouldResume = !video.paused;
+
+        try {
+            const refreshed = await fetchMatch(targetMatchId, { refreshUrls: true });
+
+            // Merge only refreshed URL/preview fields for the matching match ID so newer local event edits are preserved
+            onMatchUpdated(prev => mergeRefreshedVideoFields(prev, refreshed), targetMatchId);
+
+            if (matchIdRef.current !== targetMatchId) {
+                return false;
+            }
+
+            let nextSrc: string | undefined;
+            if (activePreviewUrl) {
+                const matchedRender = activePreviewRenderId
+                    ? refreshed.renders?.find(r => r.id === activePreviewRenderId)
+                    : undefined;
+                nextSrc = matchedRender?.video_url || undefined;
+                if (nextSrc && nextSrc !== activePreviewUrl) {
+                    setPendingSeekTime(resumeTime);
+                    setWasPlaying(shouldResume);
+                    setActivePreviewUrl(nextSrc);
+                    setActiveVideoSrc(nextSrc);
+                    return true;
+                }
+            } else {
+                const refreshedMap: Record<string, string> = {
+                    '480p': refreshed.preview_resolutions?.['480p'] || `/api/matches/${targetMatchId}/preview?res=480p`,
+                    '720p': refreshed.preview_resolutions?.['720p'] || refreshed.preview_video_url || `/api/matches/${targetMatchId}/preview?res=720p`,
+                    original: refreshed.preview_resolutions?.['original'] || refreshed.video_url || `/api/matches/${targetMatchId}/stream`
+                };
+                resolutionUrlMapRef.current = refreshedMap;
+                nextSrc = refreshedMap[selectedResolution] || refreshedMap['720p'] || refreshedMap.original;
+                if (nextSrc && nextSrc !== activeVideoSrc) {
+                    setPendingSeekTime(resumeTime);
+                    setWasPlaying(shouldResume);
+                    setActiveVideoSrc(nextSrc);
+                    return true;
+                }
+            }
+            return false;
+        } catch (err) {
+            console.error('Failed to refresh expired video URL:', err);
+            return false;
+        } finally {
+            tracker.inFlight = false;
         }
-    }, [currentMatch.id, currentMatch.video_filename, selectedResolution, defaultPreviewUrl, activePreviewUrl]);
+    }, [currentMatch.id, activePreviewUrl, activePreviewRenderId, selectedResolution, activeVideoSrc, onMatchUpdated, mergeRefreshedVideoFields]);
 
     const handleSelectResolution = (resId: string) => {
         if (resId === selectedResolution) return;
@@ -92,82 +204,243 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         }
         setSelectedResolution(resId);
         localStorage.setItem('tt_preferred_resolution', resId);
-
-        const target = availableResolutions.find(r => r.id === resId);
-        if (target) {
-            loadedSourceKeyRef.current = `${currentMatch.id}:${currentMatch.video_filename || ''}:${resId}`;
-            setActiveVideoSrc(target.url);
-        }
     };
 
     const handleRetryVideo = useCallback(async () => {
+        const targetMatchId = currentMatch.id;
+        let resolvedSrc = activeVideoSrc;
         try {
-            const refreshed = await fetchMatch(currentMatch.id);
-            onMatchUpdated(refreshed);
-            const resMap = refreshed.preview_resolutions || {};
-            const nextUrl = activePreviewUrl
-                ? activePreviewUrl
-                : (selectedResolution === '480p'
-                    ? (resMap['480p'] || `/api/matches/${refreshed.id}/preview?res=480p`)
-                    : selectedResolution === 'original'
-                        ? (resMap['original'] || refreshed.video_url || `/api/matches/${refreshed.id}/stream`)
-                        : (resMap['720p'] || refreshed.preview_video_url || `/api/matches/${refreshed.id}/preview?res=720p`));
-            setActiveVideoSrc(nextUrl);
+            const refreshed = await fetchMatch(targetMatchId, { refreshUrls: true });
+            onMatchUpdated(prev => mergeRefreshedVideoFields(prev, refreshed), targetMatchId);
+            if (matchIdRef.current !== targetMatchId) {
+                return;
+            }
+            if (activePreviewUrl) {
+                const matchedRender = activePreviewRenderId
+                    ? refreshed.renders?.find(r => r.id === activePreviewRenderId)
+                    : undefined;
+                resolvedSrc = matchedRender?.video_url || activePreviewUrl;
+                if (resolvedSrc !== activePreviewUrl) {
+                    setActivePreviewUrl(resolvedSrc);
+                    setActiveVideoSrc(resolvedSrc);
+                    return;
+                }
+            } else {
+                const refreshedMap: Record<string, string> = {
+                    '480p': refreshed.preview_resolutions?.['480p'] || `/api/matches/${targetMatchId}/preview?res=480p`,
+                    '720p': refreshed.preview_resolutions?.['720p'] || refreshed.preview_video_url || `/api/matches/${targetMatchId}/preview?res=720p`,
+                    original: refreshed.preview_resolutions?.['original'] || refreshed.video_url || `/api/matches/${targetMatchId}/stream`
+                };
+                resolutionUrlMapRef.current = refreshedMap;
+                resolvedSrc = refreshedMap[selectedResolution] || refreshedMap['720p'] || refreshedMap.original;
+                if (resolvedSrc !== activeVideoSrc) {
+                    setActiveVideoSrc(resolvedSrc);
+                    return;
+                }
+            }
         } catch (err) {
             console.error('Failed to refresh match for video retry:', err);
         }
+
+        // URL did not change; suppress immediate duplicate auto-recovery fetch on error and reload manually
+        videoRecoveryRef.current.attempts = MAX_VIDEO_RECOVERY_ATTEMPTS;
+        videoRecoveryRef.current.lastAttemptAt = Date.now();
         if (videoRef.current) {
             videoRef.current.load();
         }
-    }, [currentMatch.id, onMatchUpdated, activePreviewUrl, selectedResolution]);
+    }, [currentMatch.id, activeVideoSrc, onMatchUpdated, mergeRefreshedVideoFields, activePreviewUrl, activePreviewRenderId, selectedResolution]);
 
-    // Polling for active render jobs progress
+    // Polling for active render jobs progress — keyed strictly on match ID + boolean active flag
+    const hasActiveRender = Boolean(
+        currentMatch.renders?.some(r => r.status === 'rendering' || r.status === 'pending')
+    );
     useEffect(() => {
-        const hasActiveRender = currentMatch.renders?.some(
-            r => r.status === 'rendering' || r.status === 'pending'
-        );
         if (!hasActiveRender) return;
 
+        const targetMatchId = currentMatch.id;
         const interval = setInterval(async () => {
             try {
-                const renders = await fetchMatchRenders(currentMatch.id);
-                onMatchUpdated({
-                    ...currentMatch,
+                const renders = await fetchMatchRenders(targetMatchId);
+                onMatchUpdated(prev => (prev.id !== targetMatchId ? prev : {
+                    ...prev,
                     renders
-                });
+                }), targetMatchId);
             } catch (err) {
                 console.error('Render polling error:', err);
             }
         }, 2500);
 
         return () => clearInterval(interval);
-    }, [currentMatch.id, currentMatch.renders, onMatchUpdated]);
+    }, [currentMatch.id, hasActiveRender, onMatchUpdated]);
 
+    // Debounced, sequenced autosave with in-flight flush tracking & per-match isolation
     const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');
+    const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const savedResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const saveSeqByMatchRef = useRef<Record<string, number>>({});
+    const pendingSaveRef = useRef<{ matchId: string; events: MatchEvent[]; seq: number } | null>(null);
+    const activeSaveControllerRef = useRef<AbortController | null>(null);
+    const inFlightSavePromiseRef = useRef<Promise<void> | null>(null);
+    const inFlightSaveMatchIdRef = useRef<string | null>(null);
+    const matchIdRef = useRef<string>(currentMatch.id);
+    matchIdRef.current = currentMatch.id;
 
-    const autoSave = useCallback(async (updatedEvents: MatchEvent[]) => {
-        onMatchUpdated({
-            ...currentMatch,
-            events: updatedEvents
-        });
-        setSaveStatus('saving');
-        try {
-            const result = await saveMatchEvents(currentMatch.id, updatedEvents);
-            const mergedMatch: Match = {
-                ...result,
-                video_url: result.video_url || currentMatch.video_url,
-                preview_video_url: result.preview_video_url || currentMatch.preview_video_url,
-                preview_resolutions: result.preview_resolutions || currentMatch.preview_resolutions,
-                rendered_video_url: result.rendered_video_url || currentMatch.rendered_video_url
-            };
-            onMatchUpdated(mergedMatch);
-            setSaveStatus('saved');
-            setTimeout(() => setSaveStatus('idle'), 2000);
-        } catch (err) {
-            console.error('Save failed:', err);
-            setSaveStatus('failed');
+    const persistEventsNow = useCallback((
+        targetMatchId: string,
+        eventsToSave: MatchEvent[],
+        reqSeq: number,
+        options?: { keepalive?: boolean }
+    ): Promise<void> => {
+        // Only abort an in-flight save if it targets the same match (never abort a prior match's flush)
+        if (activeSaveControllerRef.current && inFlightSaveMatchIdRef.current === targetMatchId) {
+            activeSaveControllerRef.current.abort();
         }
-    }, [currentMatch, onMatchUpdated]);
+        const controller = options?.keepalive ? null : new AbortController();
+        activeSaveControllerRef.current = controller;
+
+        if (targetMatchId === matchIdRef.current) {
+            setSaveStatus('saving');
+        }
+
+        let savePromise!: Promise<void>;
+        savePromise = (async () => {
+            try {
+                const result = await saveMatchEvents(targetMatchId, eventsToSave, {
+                    signal: controller?.signal,
+                    keepalive: options?.keepalive
+                });
+                // Ignore stale out-of-order responses if newer local edits happened for this match
+                if (reqSeq !== (saveSeqByMatchRef.current[targetMatchId] || 0)) {
+                    return;
+                }
+                onMatchUpdated(
+                    prev => (prev.id !== result.id ? prev : mergeMatchPreservingUrls(prev, result)),
+                    targetMatchId
+                );
+                if (targetMatchId === matchIdRef.current) {
+                    setSaveStatus('saved');
+                    if (savedResetTimerRef.current) {
+                        clearTimeout(savedResetTimerRef.current);
+                    }
+                    savedResetTimerRef.current = setTimeout(() => {
+                        if (
+                            targetMatchId === matchIdRef.current &&
+                            reqSeq === (saveSeqByMatchRef.current[targetMatchId] || 0)
+                        ) {
+                            setSaveStatus('idle');
+                        }
+                    }, 2000);
+                }
+            } catch (err: any) {
+                if (err?.name === 'AbortError' || reqSeq !== (saveSeqByMatchRef.current[targetMatchId] || 0)) {
+                    return;
+                }
+                console.error('Save failed:', err);
+                if (targetMatchId === matchIdRef.current) {
+                    setSaveStatus('failed');
+                }
+            } finally {
+                if (activeSaveControllerRef.current === controller) {
+                    activeSaveControllerRef.current = null;
+                }
+                if (inFlightSavePromiseRef.current === savePromise) {
+                    inFlightSavePromiseRef.current = null;
+                    inFlightSaveMatchIdRef.current = null;
+                }
+            }
+        })();
+
+        inFlightSavePromiseRef.current = savePromise;
+        inFlightSaveMatchIdRef.current = targetMatchId;
+        return savePromise;
+    }, [onMatchUpdated]);
+
+    const flushPendingSave = useCallback(async (options?: { keepalive?: boolean; matchId?: string }) => {
+        const pending = pendingSaveRef.current;
+        if (pending && (!options?.matchId || pending.matchId === options.matchId)) {
+            if (saveTimerRef.current) {
+                clearTimeout(saveTimerRef.current);
+                saveTimerRef.current = null;
+            }
+            pendingSaveRef.current = null;
+            await persistEventsNow(pending.matchId, pending.events, pending.seq, options);
+            return;
+        }
+
+        // Wait for any already in-flight PATCH for this match to settle before dependent writes proceed
+        const inFlight = inFlightSavePromiseRef.current;
+        if (inFlight && (!options?.matchId || inFlightSaveMatchIdRef.current === options.matchId)) {
+            await inFlight;
+        }
+    }, [persistEventsNow]);
+
+    // Flush any pending save against the previous match ID when navigating directly between matches
+    const prevMatchIdRef = useRef<string>(currentMatch.id);
+    useEffect(() => {
+        if (prevMatchIdRef.current !== currentMatch.id) {
+            const previousMatchId = prevMatchIdRef.current;
+            prevMatchIdRef.current = currentMatch.id;
+            if (pendingSaveRef.current?.matchId === previousMatchId) {
+                void flushPendingSave({ keepalive: true, matchId: previousMatchId });
+            }
+            setActivePreviewUrl(null);
+            setActivePreviewRenderId(null);
+            setPendingStartTime(null);
+            setSaveStatus('idle');
+        }
+    }, [currentMatch.id, flushPendingSave]);
+
+    const autoSave = useCallback((updatedEvents: MatchEvent[], immediate: boolean = false) => {
+        const targetMatchId = currentMatch.id;
+        onMatchUpdated(prev => (prev.id !== targetMatchId ? prev : {
+            ...prev,
+            events: updatedEvents
+        }), targetMatchId);
+
+        const reqSeq = (saveSeqByMatchRef.current[targetMatchId] || 0) + 1;
+        saveSeqByMatchRef.current[targetMatchId] = reqSeq;
+        pendingSaveRef.current = { matchId: targetMatchId, events: updatedEvents, seq: reqSeq };
+
+        if (saveTimerRef.current) {
+            clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
+        }
+
+        if (immediate) {
+            pendingSaveRef.current = null;
+            void persistEventsNow(targetMatchId, updatedEvents, reqSeq);
+            return;
+        }
+
+        setSaveStatus('saving');
+        saveTimerRef.current = setTimeout(() => {
+            saveTimerRef.current = null;
+            const latest = pendingSaveRef.current;
+            pendingSaveRef.current = null;
+            if (latest) {
+                void persistEventsNow(latest.matchId, latest.events, latest.seq);
+            }
+        }, AUTOSAVE_DEBOUNCE_MS);
+    }, [currentMatch.id, onMatchUpdated, persistEventsNow]);
+
+    // Flush any debounced events if the tab closes or WorkspaceView unmounts
+    useEffect(() => {
+        const handleBeforeUnload = () => {
+            void flushPendingSave({ keepalive: true });
+        };
+        window.addEventListener('beforeunload', handleBeforeUnload);
+        return () => {
+            window.removeEventListener('beforeunload', handleBeforeUnload);
+            if (savedResetTimerRef.current) {
+                clearTimeout(savedResetTimerRef.current);
+            }
+            if (pendingSaveRef.current) {
+                void flushPendingSave({ keepalive: true });
+            } else if (saveTimerRef.current) {
+                clearTimeout(saveTimerRef.current);
+            }
+        };
+    }, [flushPendingSave]);
 
     const handleAddEvent = useCallback((newEvent: MatchEvent) => {
         const newEvents = [...currentMatch.events, newEvent];
@@ -242,7 +515,6 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         const sorted = [...currentMatch.events].sort((a, b) => a.start - b.start || a.end - b.end);
         if (sorted[index]) {
             sorted[index] = { ...sorted[index], winner: newWinner };
-            onMatchUpdated({ ...currentMatch, events: sorted });
             autoSave(sorted);
         }
     };
@@ -256,7 +528,6 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 end: newEnd
             };
             sorted.sort((a, b) => a.start - b.start || a.end - b.end);
-            onMatchUpdated({ ...currentMatch, events: sorted });
             autoSave(sorted);
         }
     };
@@ -272,14 +543,16 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         label: string,
         options: RenderOptions
     ) => {
+        const targetMatchId = currentMatch.id;
         setIsRenderingJob(true);
         try {
-            const newJob = await createRenderJob(currentMatch.id, type, label, options);
-            const updatedRenders = [...(currentMatch.renders || []), newJob];
-            onMatchUpdated({
-                ...currentMatch,
-                renders: updatedRenders
-            });
+            // Ensure any debounced or in-flight event edits are persisted before rendering starts
+            await flushPendingSave({ matchId: targetMatchId });
+            const newJob = await createRenderJob(targetMatchId, type, label, options);
+            onMatchUpdated(prev => (prev.id !== targetMatchId ? prev : {
+                ...prev,
+                renders: [...(prev.renders || []), newJob]
+            }), targetMatchId);
         } catch (err: any) {
             alert(err.message || 'Failed to start render job.');
         } finally {
@@ -289,19 +562,17 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
     const handleDeleteRender = async (renderId: string) => {
         if (!window.confirm('Are you sure you want to delete this rendered video?')) return;
+        const targetMatchId = currentMatch.id;
         try {
-            await deleteRenderJob(currentMatch.id, renderId);
-            const updatedRenders = (currentMatch.renders || []).filter(r => r.id !== renderId);
-            onMatchUpdated({
-                ...currentMatch,
-                renders: updatedRenders
-            });
-            if (activePreviewUrl) {
-                const deleted = currentMatch.renders?.find(r => r.id === renderId);
-                if (deleted && deleted.video_url === activePreviewUrl) {
-                    setActiveVideoSrc(defaultPreviewUrl);
-                    setActivePreviewUrl(null);
-                }
+            await deleteRenderJob(targetMatchId, renderId);
+            const deleted = currentMatch.renders?.find(r => r.id === renderId);
+            onMatchUpdated(prev => (prev.id !== targetMatchId ? prev : {
+                ...prev,
+                renders: (prev.renders || []).filter(r => r.id !== renderId)
+            }), targetMatchId);
+            if (activePreviewUrl && ((deleted && deleted.video_url === activePreviewUrl) || activePreviewRenderId === renderId)) {
+                setActivePreviewUrl(null);
+                setActivePreviewRenderId(null);
             }
         } catch (err: any) {
             alert(err.message || 'Failed to delete render job.');
@@ -309,29 +580,32 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     };
 
     const handleCancelRender = async (renderId: string) => {
+        const targetMatchId = currentMatch.id;
         try {
-            await cancelRenderJob(currentMatch.id, renderId);
-            const renders = await fetchMatchRenders(currentMatch.id);
-            onMatchUpdated({
-                ...currentMatch,
+            await cancelRenderJob(targetMatchId, renderId);
+            const renders = await fetchMatchRenders(targetMatchId);
+            onMatchUpdated(prev => (prev.id !== targetMatchId ? prev : {
+                ...prev,
                 renders
-            });
+            }), targetMatchId);
         } catch (err: any) {
             alert(err.message || 'Failed to cancel render job.');
         }
     };
 
     const handlePreviewRender = (videoUrl: string) => {
-        setActiveVideoSrc(videoUrl);
+        const matched = currentMatch.renders?.find(r => r.video_url === videoUrl);
+        setActivePreviewRenderId(matched?.id || null);
         setActivePreviewUrl(videoUrl);
     };
 
     const handleResetToOriginalVideo = () => {
-        setActiveVideoSrc(defaultPreviewUrl);
         setActivePreviewUrl(null);
+        setActivePreviewRenderId(null);
     };
 
-    const handleBackClick = () => {
+    const handleBackClick = async () => {
+        await flushPendingSave({ matchId: currentMatch.id });
         if (videoRef.current) {
             videoRef.current.pause();
             videoRef.current.src = '';
@@ -340,8 +614,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     };
 
     const handleSaveMetadata = async (updates: { name?: string; player1?: string; player2?: string; first_server?: 'player1' | 'player2' }) => {
-        const updated = await updateMatch(currentMatch.id, updates);
-        onMatchUpdated(updated);
+        const targetMatchId = currentMatch.id;
+        await flushPendingSave({ matchId: targetMatchId });
+        const updated = await updateMatch(targetMatchId, updates);
+        onMatchUpdated(prev => (prev.id !== updated.id ? prev : mergeMatchPreservingUrls(prev, updated)), targetMatchId);
     };
 
     return (
@@ -367,6 +643,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                         wasPlaying={wasPlaying}
                         onSeekRestored={() => setPendingSeekTime(null)}
                         onRetryVideo={handleRetryVideo}
+                        onVideoError={handleVideoError}
+                        onVideoCanPlay={handleVideoCanPlay}
                     />
                     <StatusPanel
                         pendingStartTime={pendingStartTime}
@@ -390,9 +668,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     <FirstServerCard
                         currentMatch={currentMatch}
                         onFirstServerChange={async (fs: 'player1' | 'player2') => {
+                            const targetMatchId = currentMatch.id;
                             try {
-                                const updated = await updateMatch(currentMatch.id, { first_server: fs });
-                                onMatchUpdated(updated);
+                                await flushPendingSave({ matchId: targetMatchId });
+                                const updated = await updateMatch(targetMatchId, { first_server: fs });
+                                onMatchUpdated(
+                                    prev => (prev.id !== updated.id ? prev : mergeMatchPreservingUrls(prev, updated)),
+                                    targetMatchId
+                                );
                             } catch (err) {
                                 console.error('Failed to update first server:', err);
                             }
@@ -406,7 +689,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                         onUpdateEventTimestamp={handleUpdateEventTimestamp}
                         onUpdateWinner={handleUpdateWinner}
                         onDeleteEvent={handleDeleteEvent}
-                        onSaveEvents={() => autoSave(currentMatch.events)}
+                        onSaveEvents={() => autoSave(currentMatch.events, true)}
                         saveStatus={saveStatus}
                         getCurrentVideoTime={() => videoRef.current?.currentTime || 0}
                     />

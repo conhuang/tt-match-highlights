@@ -31,6 +31,21 @@ class DatabaseRepository(ABC):
         pass
 
     @abstractmethod
+    def update_match_metadata(
+        self,
+        match_id: str,
+        fps: Optional[float] = None,
+        duration: Optional[float] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> Optional[dict]:
+        pass
+
+    @abstractmethod
+    def update_match_fields(self, match_id: str, fields: dict) -> Optional[dict]:
+        pass
+
+    @abstractmethod
     def delete_match(self, match_id: str) -> bool:
         pass
 
@@ -184,6 +199,79 @@ class SQLiteRepository(DatabaseRepository):
             conn.commit()
         return self.get_match(match_id)
 
+    def update_match_metadata(
+        self,
+        match_id: str,
+        fps: Optional[float] = None,
+        duration: Optional[float] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> Optional[dict]:
+        updates = []
+        params = []
+        for col, val in (
+            ("fps", fps),
+            ("duration", duration),
+            ("width", width),
+            ("height", height),
+        ):
+            if val is not None:
+                updates.append(f"{col} = ?")
+                params.append(val)
+
+        if not updates:
+            return self.get_match(match_id)
+
+        params.append(match_id)
+        with self._get_connection() as conn:
+            conn.execute(
+                f"UPDATE matches SET {', '.join(updates)} WHERE id = ?",
+                tuple(params),
+            )
+            conn.commit()
+        return self.get_match(match_id)
+
+    _UPDATABLE_COLUMNS = {
+        "name",
+        "player1",
+        "player2",
+        "first_server",
+        "events",
+        "renders",
+        "video_filename",
+        "original_filename",
+        "rendered_video_filename",
+        "fps",
+        "duration",
+        "width",
+        "height",
+        "preview_video_filename",
+        "preview_video_480p_filename",
+    }
+
+    def update_match_fields(self, match_id: str, fields: dict) -> Optional[dict]:
+        valid_items = [(k, v) for k, v in fields.items() if k in self._UPDATABLE_COLUMNS]
+        if not valid_items:
+            return self.get_match(match_id)
+
+        set_clauses = []
+        values = []
+        for col, val in valid_items:
+            set_clauses.append(f"{col} = ?")
+            if col in ("events", "renders"):
+                values.append(json.dumps(val or []))
+            else:
+                values.append(val)
+        values.append(match_id)
+
+        with self._get_connection() as conn:
+            conn.execute(
+                f"UPDATE matches SET {', '.join(set_clauses)} WHERE id = ?",
+                tuple(values),
+            )
+            conn.commit()
+        return self.get_match(match_id)
+
     def delete_match(self, match_id: str) -> bool:
         with self._get_connection() as conn:
             cursor = conn.execute("DELETE FROM matches WHERE id = ?", (match_id,))
@@ -298,6 +386,85 @@ class DynamoDBRepository(DatabaseRepository):
         response = self.table.update_item(
             Key={"id": match_id},
             UpdateExpression="set " + ", ".join(set_parts),
+            ExpressionAttributeValues=expr_values,
+            ReturnValues="ALL_NEW"
+        )
+        return _from_dynamo_item(response.get("Attributes"))
+
+    def update_match_metadata(
+        self,
+        match_id: str,
+        fps: Optional[float] = None,
+        duration: Optional[float] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> Optional[dict]:
+        set_parts = []
+        expr_names = {}
+        expr_values = {}
+        for attr, val in (
+            ("fps", fps),
+            ("duration", duration),
+            ("width", width),
+            ("height", height),
+        ):
+            if val is not None:
+                name_key = f"#{attr}"
+                val_key = f":{attr}"
+                set_parts.append(f"{name_key} = {val_key}")
+                expr_names[name_key] = attr
+                expr_values[val_key] = _to_dynamo_item(val)
+
+        if not set_parts:
+            return self.get_match(match_id)
+
+        response = self.table.update_item(
+            Key={"id": match_id},
+            UpdateExpression="SET " + ", ".join(set_parts),
+            ExpressionAttributeNames=expr_names,
+            ExpressionAttributeValues=expr_values,
+            ReturnValues="ALL_NEW",
+        )
+        attrs = response.get("Attributes")
+        return _from_dynamo_item(attrs) if attrs is not None else None
+
+    _UPDATABLE_FIELDS = {
+        "name",
+        "player1",
+        "player2",
+        "first_server",
+        "events",
+        "renders",
+        "video_filename",
+        "original_filename",
+        "rendered_video_filename",
+        "fps",
+        "duration",
+        "width",
+        "height",
+        "preview_video_filename",
+        "preview_video_480p_filename",
+    }
+
+    def update_match_fields(self, match_id: str, fields: dict) -> Optional[dict]:
+        valid_items = [(k, v) for k, v in fields.items() if k in self._UPDATABLE_FIELDS]
+        if not valid_items:
+            return self.get_match(match_id)
+
+        set_parts = []
+        expr_names = {}
+        expr_values = {}
+        for idx, (col, val) in enumerate(valid_items):
+            name_key = f"#f{idx}"
+            val_key = f":v{idx}"
+            set_parts.append(f"{name_key} = {val_key}")
+            expr_names[name_key] = col
+            expr_values[val_key] = _to_dynamo_item(val)
+
+        response = self.table.update_item(
+            Key={"id": match_id},
+            UpdateExpression="SET " + ", ".join(set_parts),
+            ExpressionAttributeNames=expr_names,
             ExpressionAttributeValues=expr_values,
             ReturnValues="ALL_NEW"
         )

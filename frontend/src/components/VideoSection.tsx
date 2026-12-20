@@ -20,6 +20,8 @@ interface VideoSectionProps {
     wasPlaying?: boolean;
     onSeekRestored?: () => void;
     onRetryVideo?: () => Promise<void> | void;
+    onVideoError?: (e: React.SyntheticEvent<HTMLVideoElement>) => Promise<boolean> | boolean | void;
+    onVideoCanPlay?: () => void;
 }
 
 export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
@@ -32,7 +34,9 @@ export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
     pendingSeekTime,
     wasPlaying,
     onSeekRestored,
-    onRetryVideo
+    onRetryVideo,
+    onVideoError,
+    onVideoCanPlay
 }, ref) => {
     const [detectedWidth, setDetectedWidth] = useState<number | null>(null);
     const [detectedHeight, setDetectedHeight] = useState<number | null>(null);
@@ -40,6 +44,8 @@ export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
     const [playbackError, setPlaybackError] = useState<boolean>(false);
     const [isRetrying, setIsRetrying] = useState<boolean>(false);
     const dropdownRef = useRef<HTMLDivElement>(null);
+    const latestSrcRef = useRef<string>(src);
+    latestSrcRef.current = src;
 
     // Clear playback error whenever video source changes
     useEffect(() => {
@@ -79,8 +85,17 @@ export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
         }
     };
 
-    const handleVideoError = () => {
-        setPlaybackError(true);
+    const handleCanPlay = () => {
+        setPlaybackError(false);
+        onVideoCanPlay?.();
+    };
+
+    const handleVideoError = async (e: React.SyntheticEvent<HTMLVideoElement>) => {
+        const failedSrc = src;
+        const recovered = await onVideoError?.(e);
+        if (!recovered && latestSrcRef.current === failedSrc) {
+            setPlaybackError(true);
+        }
     };
 
     const handleRetryClick = async () => {
@@ -183,6 +198,7 @@ export const VideoSection = forwardRef<HTMLVideoElement, VideoSectionProps>(({
                     className="video-player"
                     onLoadedMetadata={handleLoadedMetadata}
                     onError={handleVideoError}
+                    onCanPlay={handleCanPlay}
                 />
                 {playbackError && (
                     <div className="video-error-overlay" role="alert">

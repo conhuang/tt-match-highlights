@@ -5,8 +5,9 @@ import subprocess
 import time
 import json
 import logging
+import threading
 from datetime import datetime
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Dict, Any, Optional, List, Tuple, Callable
 
 # Automatically resolve src/ directory for tt_video_editor package
 src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -15,6 +16,22 @@ if src_dir not in sys.path:
 
 from app.models import Match, RenderJob
 from app.video_utils import extract_video_metadata
+from tt_video_editor.color_utils import (
+    HDR_TRANSFER_FUNCTIONS,
+    NCLC_MATRIX_MAP,
+    NCLC_PRIMARIES_MAP,
+    NCLC_TRANSFER_MAP,
+    SCALE_MATRIX_MAP,
+    build_card_video_filter,
+    build_h264_color_bsf,
+    build_hdr_to_sdr_filter,
+    build_overlay_video_filter,
+    build_sdr_clip_video_filter,
+    get_nclc_codes,
+    get_scale_color_matrix,
+    parse_stream_color_metadata,
+    resolve_output_color_metadata,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,13 +71,34 @@ def update_render_job_status(
                 r.video_duration_seconds = video_duration_seconds
         updated_renders.append(r.model_dump())
     
-    match_dict = match.model_dump()
-    match_dict["renders"] = updated_renders
-    db_repo.create_match(match_dict)
+    db_repo.update_match_fields(match_id, {"renders": updated_renders})
 
 
 CANCELLED_RENDER_JOBS = set()
 RUNNING_PROCESSES: Dict[str, subprocess.Popen] = {}
+ACTIVE_RENDER_JOBS = set()
+_render_state_lock = threading.Lock()
+_on_render_start_hooks: List[Callable[[], None]] = []
+_on_renders_idle_hooks: List[Callable[[], None]] = []
+
+
+def register_render_lifecycle_hooks(
+    on_start: Optional[Callable[[], None]] = None,
+    on_idle: Optional[Callable[[], None]] = None,
+) -> None:
+    """Registers callbacks invoked when a render job starts and when all active render jobs finish."""
+    with _render_state_lock:
+        if on_start is not None and on_start not in _on_render_start_hooks:
+            _on_render_start_hooks.append(on_start)
+        if on_idle is not None and on_idle not in _on_renders_idle_hooks:
+            _on_renders_idle_hooks.append(on_idle)
+
+
+def has_active_renders() -> bool:
+    """Returns True if any render job or render subprocess is currently active."""
+    from app.job_queue import is_render_active
+    with _render_state_lock:
+        return bool(ACTIVE_RENDER_JOBS or RUNNING_PROCESSES or is_render_active())
 
 
 def cancel_render_job(match_id: str, render_id: str, db_repo) -> bool:
@@ -89,11 +127,14 @@ def cancel_render_job(match_id: str, render_id: str, db_repo) -> bool:
 
 
 def run_cancellable_cmd(cmd: List[str], render_id: str):
-    """Executes a subprocess command while checking for cancellation signals."""
+    """Executes a subprocess command while checking for cancellation signals and applying CPU priority throttling."""
     if render_id in CANCELLED_RENDER_JOBS:
         raise InterruptedError("Render job cancelled by user.")
 
+    from app.job_queue import apply_process_nice
+
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    apply_process_nice(proc.pid)
     RUNNING_PROCESSES[render_id] = proc
     try:
         ret = proc.wait()
@@ -105,117 +146,45 @@ def run_cancellable_cmd(cmd: List[str], render_id: str):
         RUNNING_PROCESSES.pop(render_id, None)
 
 
-def execute_render_job(
-    match_id: str,
-    render_id: str,
-    db_repo,
-    storage_provider
-):
+def _get_s3_cache_thresholds() -> Tuple[int, int, int]:
+    """Returns (min_clips, max_file_bytes, free_headroom_bytes) for adaptive local S3 source caching."""
+    try:
+        min_clips = max(1, int(os.getenv("RENDER_S3_CACHE_MIN_CLIPS", "15")))
+    except ValueError:
+        min_clips = 15
+    try:
+        max_bytes = max(1, int(os.getenv("RENDER_S3_CACHE_MAX_BYTES", str(1500 * 1024 * 1024))))
+    except ValueError:
+        max_bytes = 1500 * 1024 * 1024
+    try:
+        headroom = max(0, int(os.getenv("RENDER_S3_CACHE_FREE_HEADROOM_BYTES", str(512 * 1024 * 1024))))
+    except ValueError:
+        headroom = 512 * 1024 * 1024
+    return min_clips, max_bytes, headroom
+
+
+def should_cache_s3_source_locally(
+    clip_count: int,
+    object_size: Optional[int],
+    cache_dir: str
+) -> bool:
     """
-    Background worker task executing video rendering for a match.
-    Enforces 1080p max resolution capping, '-preset superfast', color space preservation/HDR tone-mapping,
-    and positive render option signals (include_scoreboard, include_game_cards).
+    Decides whether a high-rally S3 render should download the source video once into temp_dir
+    instead of performing repeated remote HTTP range seeks and TLS handshakes per clip.
+    Safely guards small EC2 volumes by requiring ample free disk headroom.
     """
-    render_start_time = time.time()
-    record = db_repo.get_match(match_id)
-    if not record:
-        logger.error(f"Render failed: Match {match_id} not found.")
-        return
-
-    match = Match.model_validate(record)
-    
-    # Locate target render job configuration
-    target_job: Optional[RenderJob] = None
-    for r in match.renders:
-        if r.id == render_id:
-            target_job = r
-            break
-
-    if not target_job:
-        logger.error(f"Render failed: RenderJob {render_id} not found in match {match_id}.")
-        return
-
-    options = target_job.options
-    highlights_only = options.highlights_only
-    include_scoreboard = options.include_scoreboard
-    include_game_cards = options.include_game_cards
-    cpu_mode = options.cpu_mode
-
-    events = match.events
-    if not events:
-        update_render_job_status(
-            match_id, render_id, db_repo,
-            status="failed", progress=0, stage="Failed",
-            error="No events logged for this match."
-        )
-        return
-
-    if highlights_only:
-        events = [e for e in events if getattr(e, "isHighlight", False)]
-        if not events:
-            update_render_job_status(
-                match_id, render_id, db_repo,
-                status="failed", progress=0, stage="Failed",
-                error="No highlighted clips found in this match."
-            )
-            return
-
-    # Check input raw video file
-    if not match.video_filename:
-        update_render_job_status(
-            match_id, render_id, db_repo,
-            status="failed", progress=0, stage="Failed",
-            error="Match missing raw video upload."
-        )
-        return
-
-    update_render_job_status(
-        match_id, render_id, db_repo,
-        status="rendering", progress=5, stage="Downloading raw video from S3"
-    )
-
-    # Working Directory setup
-    local_base = getattr(storage_provider, "base_dir", "storage")
-    remote_video_key = f"uploads/{match.video_filename}"
-    local_input_file = os.path.join(local_base, remote_video_key)
-
-    # Determine input video source (S3 presigned URL for direct range streaming if S3 active, or local file)
-    if getattr(storage_provider, "bucket_name", None) or os.getenv("STORAGE_TYPE") == "s3":
-        video_input_source = storage_provider.get_download_url(remote_video_key, expiration=7200)
-        if not video_input_source:
-            update_render_job_status(
-                match_id, render_id, db_repo,
-                status="failed", progress=0, stage="Failed",
-                error="Failed to generate S3 streaming URL."
-            )
-            return
-        log_msg = f"INFO:     [S3 DIRECT RANGE STREAMING] URL generated for match {match_id}: {video_input_source[:80]}..."
-        print(log_msg, flush=True)
-        logger.info(log_msg)
-        update_render_job_status(
-            match_id, render_id, db_repo,
-            status="rendering", progress=5, stage="Streaming clips directly from S3 (0s download wait)"
-        )
-    elif os.path.exists(local_input_file):
-        video_input_source = local_input_file
-        update_render_job_status(
-            match_id, render_id, db_repo,
-            status="rendering", progress=5, stage="Using local raw video source"
-        )
-    else:
-        os.makedirs(os.path.dirname(local_input_file), exist_ok=True)
-        download_success = storage_provider.download_file(remote_video_key, local_input_file)
-        if not download_success or not os.path.exists(local_input_file):
-            update_render_job_status(
-                match_id, render_id, db_repo,
-                status="failed", progress=0, stage="Failed",
-                error="Failed to retrieve raw video file from storage."
-            )
-            return
-        video_input_source = local_input_file
-
-    temp_dir = os.path.join(local_base, "temp_render_work", f"{match_id}_{render_id}")
-    os.makedirs(temp_dir, exist_ok=True)
+    min_clips, max_bytes, headroom = _get_s3_cache_thresholds()
+    if clip_count < min_clips:
+        return False
+    if object_size is None or object_size <= 0 or object_size > max_bytes:
+        return False
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        free_bytes = shutil.disk_usage(cache_dir).free
+        required_bytes = int(object_size * 2.5) + headroom
+        return free_bytes >= required_bytes
+    except OSError:
+        return False
 
 def probe_video_stream_info(
     video_source_path: str,
@@ -232,31 +201,40 @@ def probe_video_stream_info(
     output_fps = None
     color_space, color_trc, color_primaries = "bt709", "bt709", "bt709"
     is_hdr = False
+    audio_map: Optional[str] = "0:a:0?"
 
     try:
+        from app.video_utils import select_safe_audio_map
+
         cmd_fps = [
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=r_frame_rate,width,height,color_space,color_transfer,color_primaries",
+            "ffprobe", "-v", "error",
+            "-show_entries", "stream=codec_type,codec_name,codec_tag_string,r_frame_rate,width,height,color_space,color_transfer,color_primaries",
             "-of", "json", video_source_path
         ]
         res_fps = subprocess.run(cmd_fps, capture_output=True, text=True)
         data_fps = json.loads(res_fps.stdout)
-        if "streams" in data_fps and data_fps["streams"]:
-            st = data_fps["streams"][0]
-            if st.get("width") and st.get("height"):
-                orig_width, orig_height = int(st["width"]), int(st["height"])
-            if "r_frame_rate" in st:
-                num, den = map(float, st["r_frame_rate"].split("/"))
+        streams = data_fps.get("streams") or []
+        video_st = None
+        for s in streams:
+            ctype = s.get("codec_type")
+            if ctype == "video" or ctype is None:
+                video_st = s
+                break
+        if video_st:
+            if video_st.get("width") and video_st.get("height"):
+                orig_width, orig_height = int(video_st["width"]), int(video_st["height"])
+            if "r_frame_rate" in video_st:
+                num, den = map(float, video_st["r_frame_rate"].split("/"))
                 fps = num / den if den != 0 else 0
                 if fps > 0:
                     output_fps = str(fps)
-            cs = st.get("color_space")
-            ct = st.get("color_transfer")
-            cp = st.get("color_primaries")
-            if cs and ct and cp and cs != "unknown" and ct != "unknown" and cp != "unknown":
-                color_space, color_trc, color_primaries = cs, ct, cp
-            if "arib-std-b67" in color_trc.lower() or "smpte2084" in color_trc.lower() or "bt2020" in color_space.lower():
-                is_hdr = True
+            color_meta = parse_stream_color_metadata(video_st)
+            color_space = color_meta["color_space"]
+            color_trc = color_meta["color_trc"]
+            color_primaries = color_meta["color_primaries"]
+            is_hdr = color_meta["is_hdr"]
+        if any(s.get("codec_type") == "audio" for s in streams):
+            audio_map = select_safe_audio_map(streams)
     except Exception as e:
         logger.warning(f"ffprobe stream inspection error: {e}")
 
@@ -282,21 +260,9 @@ def probe_video_stream_info(
         "color_space": color_space,
         "color_trc": color_trc,
         "color_primaries": color_primaries,
-        "is_hdr": is_hdr
+        "is_hdr": is_hdr,
+        "audio_map": audio_map,
     }
-
-
-NCLC_PRIMARIES_MAP = {'bt709': 1, 'bt470m': 4, 'bt470bg': 5, 'smpte170m': 6, 'smpte240m': 7, 'film': 8, 'bt2020': 9, 'smpte428': 10, 'smpte431': 11, 'smpte432': 12}
-NCLC_TRANSFER_MAP = {'bt709': 1, 'gamma22': 4, 'gamma28': 5, 'smpte170m': 6, 'smpte240m': 7, 'linear': 8, 'log100': 9, 'log316': 10, 'iec61966-2-4': 11, 'bt1361e': 12, 'iec61966-2-1': 13, 'bt2020-10': 14, 'bt2020-12': 15, 'smpte2084': 16, 'arib-std-b67': 18}
-NCLC_MATRIX_MAP = {'gbr': 0, 'bt709': 1, 'fcc': 4, 'bt470bg': 5, 'smpte170m': 6, 'smpte240m': 7, 'ycgco': 8, 'bt2020nc': 9, 'bt2020c': 10}
-
-
-def get_nclc_codes(color_primaries: str, color_trc: str, color_space: str) -> Tuple[int, int, int]:
-    """Maps string color metadata names to integer NCLC VUI codes."""
-    cp = NCLC_PRIMARIES_MAP.get(color_primaries.lower(), 1)
-    ct = NCLC_TRANSFER_MAP.get(color_trc.lower(), 1)
-    cs = NCLC_MATRIX_MAP.get(color_space.lower(), 1)
-    return cp, ct, cs
 
 
 def build_ffmpeg_card_cmd(
@@ -310,22 +276,27 @@ def build_ffmpeg_card_cmd(
     color_trc: str,
     color_space: str,
     output_fps: str,
-    output_path: str
+    output_path: str,
+    is_hdr: bool = False,
 ) -> List[str]:
-    """Constructs FFmpeg command list for rendering an inter-game title card segment."""
-    cp, ct, cs = get_nclc_codes(color_primaries, color_trc, color_space)
-    bsf_opt = f"h264_metadata=colour_primaries={cp}:transfer_characteristics={ct}:matrix_coefficients={cs}"
+    """Constructs FFmpeg command list for rendering an inter-game title card segment with TV-range and SAR parity."""
+    out_primaries, out_trc, out_space = resolve_output_color_metadata(
+        color_primaries, color_trc, color_space, is_hdr=is_hdr
+    )
+    bsf_opt = build_h264_color_bsf(out_primaries, out_trc, out_space, full_range=False)
+    vf = build_card_video_filter(width, height, out_space)
     return [
         "ffmpeg", "-y", "-loop", "1", "-i", card_path,
         "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
         "-t", str(duration),
-        "-vf", f"scale={width}:{height}",
+        "-vf", vf,
         "-c:v", encoder
     ] + encoder_opts + [
         "-bsf:v", bsf_opt,
-        "-color_primaries", color_primaries,
-        "-color_trc", color_trc,
-        "-colorspace", color_space,
+        "-color_primaries", out_primaries,
+        "-color_trc", out_trc,
+        "-colorspace", out_space,
+        "-color_range", "tv",
         "-pix_fmt", "yuv420p",
         "-r", output_fps,
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
@@ -346,20 +317,63 @@ def build_ffmpeg_clip_cmd(
     color_trc: str,
     color_space: str,
     output_fps: str,
-    output_path: str
+    output_path: str,
+    is_hdr: bool = False,
+    audio_map: Optional[str] = "0:a:0?",
 ) -> List[str]:
-    """Constructs FFmpeg command list for rendering a rally video clip segment."""
-    filter_graph = f"scale={width}:{height}[vscaled]"
-    if overlay_path and os.path.exists(overlay_path):
-        filter_graph = f"[0:v]scale={width}:{height}[vscaled];[vscaled][1:v]overlay=0:0[outv]"
-        map_v = "[outv]"
-        inputs = ["-i", video_input_source, "-i", overlay_path]
-    else:
-        map_v = "[vscaled]"
-        inputs = ["-i", video_input_source]
+    """Constructs FFmpeg command list for rendering a rally video clip segment with optional HDR tone-mapping."""
+    http_opts: List[str] = []
+    if video_input_source.startswith(("http://", "https://")):
+        # Reuse TCP/TLS connections across byte-range seeks and recover cleanly from transient disconnects
+        http_opts = [
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+            "-multiple_requests", "1",
+        ]
 
-    cp, ct, cs = get_nclc_codes(color_primaries, color_trc, color_space)
-    bsf_opt = f"h264_metadata=colour_primaries={cp}:transfer_characteristics={ct}:matrix_coefficients={cs}"
+    out_primaries, out_trc, out_space = resolve_output_color_metadata(
+        color_primaries, color_trc, color_space, is_hdr=is_hdr
+    )
+
+    if is_hdr:
+        base_video_filter = build_hdr_to_sdr_filter(
+            width=width,
+            height=height,
+            source_color_primaries=color_primaries,
+            source_color_trc=color_trc,
+            source_color_space=color_space,
+        )
+    else:
+        base_video_filter = build_sdr_clip_video_filter(width, height)
+
+    has_overlay = bool(overlay_path and os.path.exists(overlay_path))
+    if has_overlay:
+        overlay_filter = build_overlay_video_filter(out_space)
+        filter_graph = (
+            f"[0:v]{base_video_filter}[vscaled];"
+            f"[1:v]{overlay_filter}[ov];"
+            f"[vscaled][ov]overlay=0:0[outv]"
+        )
+        map_v = "[outv]"
+        inputs = http_opts + ["-i", video_input_source, "-i", overlay_path]
+        next_input_idx = 2
+    else:
+        filter_graph = f"[0:v]{base_video_filter}[vscaled]"
+        map_v = "[vscaled]"
+        inputs = http_opts + ["-i", video_input_source]
+        next_input_idx = 1
+
+    extra_output_flags: List[str] = []
+    if audio_map:
+        effective_audio_map = audio_map
+    else:
+        # Source has only unsupported audio (e.g. apac-only); synthesize silent stereo AAC for concat parity
+        inputs = inputs + ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+        effective_audio_map = f"{next_input_idx}:a:0"
+        extra_output_flags.append("-shortest")
+
+    bsf_opt = build_h264_color_bsf(out_primaries, out_trc, out_space, full_range=False)
 
     return [
         "ffmpeg", "-y",
@@ -368,16 +382,18 @@ def build_ffmpeg_clip_cmd(
     ] + inputs + [
         "-filter_complex", filter_graph,
         "-map", map_v,
-        "-map", "0:a:0?",
+        "-map", effective_audio_map,
         "-c:v", encoder
     ] + encoder_opts + [
         "-bsf:v", bsf_opt,
-        "-color_primaries", color_primaries,
-        "-color_trc", color_trc,
-        "-colorspace", color_space,
+        "-color_primaries", out_primaries,
+        "-color_trc", out_trc,
+        "-colorspace", out_space,
+        "-color_range", "tv",
         "-pix_fmt", "yuv420p",
         "-r", output_fps,
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+    ] + extra_output_flags + [
         output_path
     ]
 
@@ -387,20 +403,24 @@ def build_ffmpeg_concat_cmd(
     output_path: str,
     color_primaries: str = "bt709",
     color_trc: str = "bt709",
-    color_space: str = "bt709"
+    color_space: str = "bt709",
+    is_hdr: bool = False,
 ) -> List[str]:
     """Constructs FFmpeg command list for concatenating rendered video segments with container-level NCLC color metadata."""
-    cp, ct, cs = get_nclc_codes(color_primaries, color_trc, color_space)
-    bsf_opt = f"h264_metadata=colour_primaries={cp}:transfer_characteristics={ct}:matrix_coefficients={cs}"
+    out_primaries, out_trc, out_space = resolve_output_color_metadata(
+        color_primaries, color_trc, color_space, is_hdr=is_hdr
+    )
+    bsf_opt = build_h264_color_bsf(out_primaries, out_trc, out_space, full_range=False)
     return [
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0",
         "-i", concat_list_path,
         "-c", "copy",
         "-bsf:v", bsf_opt,
-        "-color_primaries", color_primaries,
-        "-color_trc", color_trc,
-        "-colorspace", color_space,
+        "-color_primaries", out_primaries,
+        "-color_trc", out_trc,
+        "-colorspace", out_space,
+        "-color_range", "tv",
         "-movflags", "+faststart",
         output_path
     ]
@@ -414,9 +434,12 @@ def execute_render_job(
 ):
     """
     Background worker task executing video rendering for a match.
-    Enforces 1080p max resolution capping, '-preset superfast', color space preservation/HDR tone-mapping,
-    and positive render option signals (include_scoreboard, include_game_cards).
+    Enforces concurrency limits via app.job_queue, CPU thread capping, 1080p max resolution capping,
+    '-preset superfast', color space preservation/HDR tone-mapping, and adaptive local S3 caching
+    for high-rally matches when disk space permits.
     """
+    from app.job_queue import acquire_render_slot, release_render_slot, get_ffmpeg_thread_count
+
     render_start_time = time.time()
     record = db_repo.get_match(match_id)
     if not record:
@@ -470,55 +493,107 @@ def execute_render_job(
         )
         return
 
-    update_render_job_status(
-        match_id, render_id, db_repo,
-        status="rendering", progress=5, stage="Downloading raw video from S3"
+    # Acquire global render concurrency slot so multiple renders serialize safely on t4g.small
+    slot_acquired = acquire_render_slot(
+        render_id=render_id,
+        is_cancelled_fn=lambda: render_id in CANCELLED_RENDER_JOBS,
+        on_queued_fn=lambda: update_render_job_status(
+            match_id, render_id, db_repo,
+            status="rendering", progress=0,
+            stage="Queued (waiting for active render to finish)"
+        ),
     )
+    if not slot_acquired:
+        CANCELLED_RENDER_JOBS.discard(render_id)
+        now_iso = datetime.utcnow().isoformat() + "Z"
+        update_render_job_status(
+            match_id, render_id, db_repo,
+            status="failed", progress=0, stage="Cancelled",
+            error="Render job cancelled by user.",
+            completed_at=now_iso
+        )
+        return
 
-    # Working Directory setup
+    # Mark render job active and preempt any running preview FFmpeg immediately
+    with _render_state_lock:
+        ACTIVE_RENDER_JOBS.add(render_id)
+        start_hooks = list(_on_render_start_hooks)
+    for hook in start_hooks:
+        try:
+            hook()
+        except Exception as hook_err:
+            logger.warning(f"Render start hook error: {hook_err}")
+
     local_base = getattr(storage_provider, "base_dir", "storage")
-    remote_video_key = f"uploads/{match.video_filename}"
-    local_input_file = os.path.join(local_base, remote_video_key)
-
-    # Determine input video source (S3 presigned URL for direct range streaming if S3 active, or local file)
-    if getattr(storage_provider, "bucket_name", None) or os.getenv("STORAGE_TYPE") == "s3":
-        video_input_source = storage_provider.get_download_url(remote_video_key, expiration=7200)
-        if not video_input_source:
-            update_render_job_status(
-                match_id, render_id, db_repo,
-                status="failed", progress=0, stage="Failed",
-                error="Failed to generate S3 streaming URL."
-            )
-            return
-        log_msg = f"INFO:     [S3 DIRECT RANGE STREAMING] URL generated for match {match_id}: {video_input_source[:80]}..."
-        print(log_msg, flush=True)
-        logger.info(log_msg)
-        update_render_job_status(
-            match_id, render_id, db_repo,
-            status="rendering", progress=5, stage="Streaming clips directly from S3 (0s download wait)"
-        )
-    elif os.path.exists(local_input_file):
-        video_input_source = local_input_file
-        update_render_job_status(
-            match_id, render_id, db_repo,
-            status="rendering", progress=5, stage="Using local raw video source"
-        )
-    else:
-        os.makedirs(os.path.dirname(local_input_file), exist_ok=True)
-        download_success = storage_provider.download_file(remote_video_key, local_input_file)
-        if not download_success or not os.path.exists(local_input_file):
-            update_render_job_status(
-                match_id, render_id, db_repo,
-                status="failed", progress=0, stage="Failed",
-                error="Failed to retrieve raw video file from storage."
-            )
-            return
-        video_input_source = local_input_file
-
     temp_dir = os.path.join(local_base, "temp_render_work", f"{match_id}_{render_id}")
-    os.makedirs(temp_dir, exist_ok=True)
 
     try:
+        os.makedirs(temp_dir, exist_ok=True)
+        update_render_job_status(
+            match_id, render_id, db_repo,
+            status="rendering", progress=5, stage="Preparing video source"
+        )
+
+        # Working Directory setup
+        remote_video_key = f"uploads/{match.video_filename}"
+        local_input_file = os.path.join(local_base, remote_video_key)
+        is_s3 = bool(getattr(storage_provider, "bucket_name", None)) or os.getenv("STORAGE_TYPE") == "s3"
+
+        # Determine input video source:
+        # For high-rally S3 matches, cache source locally in temp_dir when disk headroom permits
+        # to eliminate repeated remote HTTP range seeks & TLS handshakes per rally clip.
+        video_input_source = None
+        if is_s3:
+            min_clips, _, _ = _get_s3_cache_thresholds()
+            if len(events) >= min_clips:
+                get_size = getattr(storage_provider, "get_object_size", None)
+                object_size = get_size(remote_video_key) if callable(get_size) else None
+                if should_cache_s3_source_locally(len(events), object_size, temp_dir):
+                    cached_source_path = os.path.join(temp_dir, f"source_{os.path.basename(match.video_filename)}")
+                    update_render_job_status(
+                        match_id, render_id, db_repo,
+                        status="rendering", progress=5,
+                        stage="Caching source video locally for fast multi-clip render"
+                    )
+                    if storage_provider.download_file(remote_video_key, cached_source_path) and os.path.exists(cached_source_path):
+                        video_input_source = cached_source_path
+                        logger.info(
+                            f"Cached S3 source locally ({object_size} bytes) for {len(events)}-clip render {render_id}"
+                        )
+
+            if not video_input_source:
+                video_input_source = storage_provider.get_download_url(remote_video_key, expiration=7200)
+                if not video_input_source:
+                    update_render_job_status(
+                        match_id, render_id, db_repo,
+                        status="failed", progress=0, stage="Failed",
+                        error="Failed to generate S3 streaming URL."
+                    )
+                    return
+                log_msg = f"INFO:     [S3 DIRECT RANGE STREAMING] URL generated for match {match_id}: {video_input_source[:80]}..."
+                print(log_msg, flush=True)
+                logger.info(log_msg)
+                update_render_job_status(
+                    match_id, render_id, db_repo,
+                    status="rendering", progress=5, stage="Streaming clips directly from S3 (0s download wait)"
+                )
+        elif os.path.exists(local_input_file):
+            video_input_source = local_input_file
+            update_render_job_status(
+                match_id, render_id, db_repo,
+                status="rendering", progress=5, stage="Using local raw video source"
+            )
+        else:
+            os.makedirs(os.path.dirname(local_input_file), exist_ok=True)
+            download_success = storage_provider.download_file(remote_video_key, local_input_file)
+            if not download_success or not os.path.exists(local_input_file):
+                update_render_job_status(
+                    match_id, render_id, db_repo,
+                    status="failed", progress=0, stage="Failed",
+                    error="Failed to retrieve raw video file from storage."
+                )
+                return
+            video_input_source = local_input_file
         # 1. Inspect Video Stream Information
         update_render_job_status(
             match_id, render_id, db_repo,
@@ -537,12 +612,19 @@ def execute_render_job(
         color_space = stream_info["color_space"]
         color_trc = stream_info["color_trc"]
         color_primaries = stream_info["color_primaries"]
+        is_hdr = bool(stream_info.get("is_hdr", False))
+        audio_map = stream_info.get("audio_map", "0:a:0?")
+        if is_hdr:
+            logger.info(
+                f"HDR source detected ({color_primaries}/{color_trc}/{color_space}) for match {match_id}; "
+                "tone-mapping render output to BT.709 SDR."
+            )
 
-        # 2. Encoder Selection (-preset superfast for CPU / Linux)
+        # 2. Encoder Selection (-preset superfast + bounded threads for CPU / Linux)
         is_macos = sys.platform == "darwin"
         if cpu_mode or not is_macos:
             encoder = "libx264"
-            encoder_opts = ["-preset", "superfast", "-crf", "18"]
+            encoder_opts = ["-preset", "superfast", "-crf", "18", "-threads", str(get_ffmpeg_thread_count())]
         else:
             encoder = "h264_videotoolbox"
             bitrate = "30M"
@@ -680,7 +762,8 @@ def execute_render_job(
                         color_trc=color_trc,
                         color_space=color_space,
                         output_fps=output_fps,
-                        output_path=seg_output
+                        output_path=seg_output,
+                        is_hdr=is_hdr,
                     )
                     run_cancellable_cmd(cmd, render_id)
 
@@ -701,7 +784,9 @@ def execute_render_job(
                         color_trc=color_trc,
                         color_space=color_space,
                         output_fps=output_fps,
-                        output_path=seg_output
+                        output_path=seg_output,
+                        is_hdr=is_hdr,
+                        audio_map=audio_map,
                     )
                     run_cancellable_cmd(cmd, render_id)
 
@@ -721,7 +806,8 @@ def execute_render_job(
             local_output_path,
             color_primaries=color_primaries,
             color_trc=color_trc,
-            color_space=color_space
+            color_space=color_space,
+            is_hdr=is_hdr,
         )
         run_cancellable_cmd(concat_cmd, render_id)
 
@@ -766,12 +852,25 @@ def execute_render_job(
             error=str(e)
         )
     finally:
+        release_render_slot(render_id)
         CANCELLED_RENDER_JOBS.discard(render_id)
         RUNNING_PROCESSES.pop(render_id, None)
-        if os.path.exists(temp_dir):
+        if temp_dir and os.path.exists(temp_dir):
             try:
                 shutil.rmtree(temp_dir)
             except Exception:
                 pass
             except OSError:
                 pass
+        with _render_state_lock:
+            ACTIVE_RENDER_JOBS.discard(render_id)
+            idle_hooks = (
+                list(_on_renders_idle_hooks)
+                if (not ACTIVE_RENDER_JOBS and not RUNNING_PROCESSES)
+                else []
+            )
+        for hook in idle_hooks:
+            try:
+                hook()
+            except Exception as hook_err:
+                logger.warning(f"Render idle hook error: {hook_err}")

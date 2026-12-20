@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Match } from './types';
 import { fetchMatches, fetchMatch, deleteMatch, verifyAuthToken } from './services/api';
 import { DashboardView } from './components/DashboardView';
@@ -9,6 +9,8 @@ import './index.css';
 export function App() {
     const [matches, setMatches] = useState<Match[]>([]);
     const [currentMatch, setCurrentMatch] = useState<Match | null>(null);
+    const currentMatchIdRef = useRef<string | null>(null);
+    currentMatchIdRef.current = currentMatch?.id ?? null;
     const [loading, setLoading] = useState(true);
     const [needsAuth, setNeedsAuth] = useState(false);
     const [authError, setAuthError] = useState<string | null>(null);
@@ -56,7 +58,14 @@ export function App() {
                     return;
                 } catch (err: any) {
                     console.error('Failed to load deep-linked match:', err);
-                    if (err.message && (err.message.includes('Authentication required') || err.message.includes('Access Denied'))) {
+                    const msg = String(err?.message || '').toLowerCase();
+                    if (
+                        err?.status === 401
+                        || err?.status === 403
+                        || msg.includes('authentication required')
+                        || msg.includes('access denied')
+                        || msg.includes('expired')
+                    ) {
                         saveRedirectIfDeepLink(path);
                         setNeedsAuth(true);
                         navigateTo('/login');
@@ -176,10 +185,26 @@ export function App() {
         }
     };
 
-    const handleMatchUpdated = (updatedMatch: Match) => {
-        setCurrentMatch(updatedMatch);
-        setMatches(prev => prev.map(m => m.id === updatedMatch.id ? updatedMatch : m));
-    };
+    const handleMatchUpdated = useCallback((
+        updater: Match | ((prev: Match) => Match),
+        targetMatchId?: string
+    ) => {
+        if (typeof updater === 'function') {
+            const matchId = targetMatchId ?? currentMatchIdRef.current;
+            setCurrentMatch(prev => {
+                if (!prev) return prev;
+                if (matchId && prev.id !== matchId) return prev;
+                return updater(prev);
+            });
+            if (matchId) {
+                setMatches(prevList => prevList.map(m => (m.id === matchId ? updater(m) : m)));
+            }
+        } else {
+            const matchId = targetMatchId ?? updater.id;
+            setCurrentMatch(prev => (prev && prev.id !== matchId ? prev : updater));
+            setMatches(prevList => prevList.map(m => (m.id === matchId ? updater : m)));
+        }
+    }, []);
 
     if (loading) {
         return (
