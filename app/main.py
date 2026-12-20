@@ -1,4 +1,5 @@
 import os
+import json
 import logging
 import tempfile
 import threading
@@ -18,9 +19,48 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Table Tennis Highlights API")
 
+DEFAULT_UPLOAD_PART_EXPIRATION = 21600  # 6 hours
+ALLOWED_VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".avi")
+
+
+def _validate_video_extension(filename: str) -> str:
+    """Normalizes and validates a video filename extension against the allowed formats."""
+    ext = os.path.splitext(filename)[1].lower() or ".mp4"
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported video format. Please upload MP4, MOV, MKV, or AVI."
+        )
+    return ext
+
+
+def _get_admin_emails() -> set:
+    """Parses ADMIN_EMAILS into a set of lowercased email addresses."""
+    raw = os.getenv("ADMIN_EMAILS", "")
+    if not raw.strip():
+        return set()
+    return {email.strip().strip('"').strip("'").lower() for email in raw.split(",") if email.strip()}
+
+
 # Initialize database repository and storage provider
 db = get_db_repository()
 storage = get_storage_provider()
+job_repo = None
+
+
+def is_durable_worker_enabled() -> bool:
+    """Returns True when long-running tasks are dispatched to the durable queue and worker process."""
+    return os.getenv("USE_DURABLE_WORKER", "true").strip().lower() not in ("false", "0", "no", "off")
+
+
+def _get_job_repo():
+    """Lazily initializes and caches the JobRepository so imports succeed without queue configuration."""
+    global job_repo
+    if job_repo is None:
+        from app.jobs import get_job_repository
+        job_repo = get_job_repository()
+    return job_repo
+
 
 @app.on_event("startup")
 def compile_typescript_locally():
@@ -44,11 +84,11 @@ def compile_typescript_locally():
         except Exception:
             pass
 
-@app.on_event("startup")
 def cleanup_interrupted_renders_on_startup():
     """
-    On server startup, scans for any render jobs that were left in 'rendering' or 'pending'
-    status when the previous container/process died or restarted, and marks them as interrupted.
+    On server startup (legacy in-process mode only), scans for any render jobs that were left in
+    'rendering' or 'pending' status when the previous container/process died or restarted, and marks
+    them as interrupted.
     """
     try:
         matches = db.list_matches()
@@ -67,6 +107,14 @@ def cleanup_interrupted_renders_on_startup():
     except Exception as e:
         import logging
         logging.getLogger(__name__).warning(f"Startup render cleanup encountered an error: {e}")
+
+
+@app.on_event("startup")
+def run_legacy_startup_render_cleanup():
+    """Runs in-process interrupted render cleanup only when durable worker mode is disabled."""
+    if not is_durable_worker_enabled():
+        cleanup_interrupted_renders_on_startup()
+
 
 def cleanup_stale_preview_temp_files(temp_dir: Optional[str] = None) -> int:
     """Removes stale *_720p.mp4 and *_480p.mp4 preview temp files left behind by a previous crash."""
@@ -90,7 +138,9 @@ def cleanup_stale_preview_temp_files(temp_dir: Optional[str] = None) -> int:
 
 @app.on_event("startup")
 def cleanup_stale_previews_on_startup():
-    """On server startup, cleans up any stale temporary preview MP4 files from the temp directory."""
+    """On server startup, cleans up stale temporary preview MP4 files only in legacy in-process mode."""
+    if is_durable_worker_enabled():
+        return
     removed = cleanup_stale_preview_temp_files()
     if removed:
         logger.info(f"Startup cleanup removed {removed} stale preview temp file(s).")
@@ -121,7 +171,7 @@ def serve_spa_frontend(match_id: Optional[str] = None):
             html = f.read()
         google_client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip().strip('"').strip("'")
         if google_client_id:
-            script_tag = f"<script>window.GOOGLE_CLIENT_ID = '{google_client_id}';</script>"
+            script_tag = f"<script>window.GOOGLE_CLIENT_ID = {json.dumps(google_client_id)};</script>"
             html = html.replace("<head>", f"<head>{script_tag}")
         return HTMLResponse(content=html)
     return {"message": "Hello World from FastAPI Backend!"}
@@ -138,6 +188,79 @@ def get_version():
         "environment": os.getenv("ENVIRONMENT", "production"),
         "timestamp": os.getenv("DEPLOYMENT_TIMESTAMP", "unknown")
     }
+
+
+@app.get("/api/health")
+def get_health():
+    """Unauthenticated readiness endpoint for blue-green deploy checks."""
+    durable = is_durable_worker_enabled()
+    mode = "durable" if durable else "in_process"
+    worker_info = {"mode": mode}
+    try:
+        if durable:
+            stats = _get_job_repo().get_queue_stats()
+            worker_info["queued_jobs"] = int(stats.get("queued_jobs", 0))
+            worker_info["active_jobs"] = int(stats.get("active_jobs", 0))
+        else:
+            from app.render_adapter import has_active_renders
+            with _preview_lock:
+                queued_previews = len(_preview_queue)
+                active_preview = 1 if _preview_active_match_id else 0
+            worker_info["queued_jobs"] = queued_previews
+            worker_info["active_jobs"] = active_preview + (1 if has_active_renders() else 0)
+    except Exception as e:
+        logger.warning(f"Health check failed to retrieve worker stats: {e}")
+        worker_info["status"] = "unavailable"
+
+    return {
+        "status": "ok",
+        "version": os.getenv("APP_VERSION", "1.0.0"),
+        "commit": os.getenv("GIT_COMMIT_SHA", "development"),
+        "worker": worker_info,
+    }
+
+
+@app.get("/api/admin/worker-status")
+def get_worker_status(current_user: dict = Depends(get_current_user)):
+    """Returns detailed worker queue statistics for authorized administrators."""
+    if current_user.get("authenticated") is not False:
+        admin_emails = _get_admin_emails()
+        user_email = (current_user.get("email") or "").strip().lower()
+        if not admin_emails or user_email not in admin_emails:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access Denied: Administrator privileges are required."
+            )
+
+    durable = is_durable_worker_enabled()
+    mode = "durable" if durable else "in_process"
+    if durable:
+        try:
+            stats = dict(_get_job_repo().get_queue_stats())
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Worker queue unavailable: {str(e)}"
+            )
+        stats["mode"] = mode
+        return stats
+
+    from app.render_adapter import ACTIVE_RENDER_JOBS, _render_state_lock
+    with _render_state_lock:
+        active_render_ids = list(ACTIVE_RENDER_JOBS)
+    with _preview_lock:
+        queued_previews = len(_preview_queue)
+        active_preview = _preview_active_match_id
+    active_items = [{"type": "render", "render_id": rid} for rid in active_render_ids]
+    if active_preview:
+        active_items.append({"type": "preview", "match_id": active_preview})
+    return {
+        "mode": mode,
+        "queued_jobs": queued_previews,
+        "active_jobs": len(active_items),
+        "active": active_items,
+    }
+
 
 @app.get("/api/auth/verify")
 def verify_auth(current_user: dict = Depends(get_current_user)):
@@ -172,6 +295,12 @@ class MultipartComplete(BaseModel):
     upload_id: str
     parts: List[MultipartPart]
     original_filename: str
+
+class MultipartRefreshUrls(BaseModel):
+    upload_id: str
+    original_filename: str
+    file_size: int
+    part_numbers: Optional[List[int]] = None
 
 # --- Matches API Endpoints ---
 
@@ -357,21 +486,44 @@ def create_render_job(match_id: str, render_create: RenderCreate, background_tas
     default_label = "Highlights Reel" if r_options.highlights_only else "Full Scored Match"
     render_label = render_create.label or default_label
 
+    durable = is_durable_worker_enabled()
     new_job = RenderJob(
         type=render_type,
         label=render_label,
         options=r_options,
-        status="rendering",
+        status="queued" if durable else "rendering",
         progress=0,
-        stage="Queued in background",
+        stage="Queued for worker" if durable else "Queued in background",
         created_at=datetime.utcnow().isoformat() + "Z"
     )
 
     match.renders.append(new_job)
     db.update_match_fields(match_id, {"renders": [r.model_dump() for r in match.renders]})
 
-    # Trigger background execution
-    background_tasks.add_task(execute_render_job, match_id, new_job.id, db, storage)
+    if durable:
+        try:
+            _get_job_repo().enqueue_job(
+                job_type="render",
+                match_id=match_id,
+                priority=1,
+                render_id=new_job.id,
+                dedup_key=f"render:{new_job.id}",
+                payload={"match_id": match_id, "render_id": new_job.id},
+            )
+        except Exception as e:
+            logger.error(f"Failed to enqueue durable render job {new_job.id} for match {match_id}: {e}")
+            new_job.status = "failed"
+            new_job.stage = "Queue Error"
+            new_job.error = f"Failed to enqueue render job: {str(e)}"
+            new_job.completed_at = datetime.utcnow().isoformat() + "Z"
+            db.update_match_fields(match_id, {"renders": [r.model_dump() for r in match.renders]})
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to enqueue render job: {str(e)}"
+            )
+    else:
+        # Legacy in-process background execution
+        background_tasks.add_task(execute_render_job, match_id, new_job.id, db, storage)
 
     job_dict = new_job.model_dump()
     return job_dict
@@ -434,6 +586,12 @@ def delete_render_job(match_id: str, render_id: str, current_user: dict = Depend
     if not target_job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"RenderJob {render_id} not found.")
 
+    if is_durable_worker_enabled():
+        try:
+            _get_job_repo().request_cancel(match_id=match_id, render_id=render_id)
+        except Exception as e:
+            logger.warning(f"Failed to cancel background job before deleting render {render_id} for match {match_id}: {e}")
+
     if target_job.filename:
         storage.delete_file(f"renders/{target_job.filename}")
 
@@ -443,7 +601,7 @@ def delete_render_job(match_id: str, render_id: str, current_user: dict = Depend
 
 @app.post("/api/matches/{match_id}/renders/{render_id}/cancel")
 def cancel_render_job_endpoint(match_id: str, render_id: str, current_user: dict = Depends(get_current_user)):
-    """Cancels an active render job mid-render and terminates running processes."""
+    """Cancels an active or queued render job and coordinates cross-process worker termination."""
     record = db.get_match(match_id)
     if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Match with ID {match_id} not found.")
@@ -451,8 +609,50 @@ def cancel_render_job_endpoint(match_id: str, render_id: str, current_user: dict
     match = Match.model_validate(record)
     _verify_match_owner(match, current_user)
 
-    from app.render_adapter import cancel_render_job
-    cancel_render_job(match_id, render_id, db)
+    from app.render_adapter import ACTIVE_RENDER_JOBS, RUNNING_PROCESSES, cancel_render_job
+
+    if not is_durable_worker_enabled():
+        cancel_render_job(match_id, render_id, db)
+        return {"status": "cancelling", "message": f"RenderJob {render_id} cancelled."}
+
+    target_job = next((r for r in match.renders if r.id == render_id), None)
+    if not target_job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"RenderJob {render_id} not found.")
+
+    repo = _get_job_repo()
+    repo.request_cancel(match_id=match_id, render_id=render_id)
+
+    running_jobs = [
+        j for j in repo.list_jobs(status="running", match_id=match_id, job_type="render")
+        if j.get("render_id") == render_id
+    ]
+
+    in_process_active = (render_id in ACTIVE_RENDER_JOBS) or (render_id in RUNNING_PROCESSES)
+    if in_process_active:
+        cancel_render_job(match_id, render_id, db)
+        return {"status": "cancelling", "message": f"RenderJob {render_id} cancelled."}
+
+    fresh_record = db.get_match(match_id) or record
+    fresh_renders = list(fresh_record.get("renders") or [])
+    now_iso = datetime.utcnow().isoformat() + "Z"
+    updated = False
+    for r in fresh_renders:
+        if isinstance(r, dict) and r.get("id") == render_id:
+            if r.get("status") not in ("completed", "failed"):
+                if running_jobs:
+                    r["stage"] = "Cancelling..."
+                else:
+                    r["status"] = "failed"
+                    r["stage"] = "Cancelled"
+                    r["progress"] = 0
+                    r["error"] = "Render job cancelled by user."
+                    r["completed_at"] = now_iso
+                updated = True
+            break
+
+    if updated:
+        db.update_match_fields(match_id, {"renders": fresh_renders})
+
     return {"status": "cancelling", "message": f"RenderJob {render_id} cancelled."}
 
 def _apply_match_update(
@@ -569,12 +769,7 @@ def initialize_multipart(match_id: str, init_data: MultipartInit, current_user: 
     match = Match.model_validate(record)
     _verify_match_owner(match, current_user)
         
-    ext = os.path.splitext(init_data.filename)[1].lower() or ".mp4"
-    if ext not in [".mp4", ".mov", ".mkv", ".avi"]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unsupported video format. Please upload MP4, MOV, MKV, or AVI."
-        )
+    ext = _validate_video_extension(init_data.filename)
         
     user_prefix = _get_user_storage_prefix(match)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
@@ -593,13 +788,14 @@ def initialize_multipart(match_id: str, init_data: MultipartInit, current_user: 
         if num_parts == 0:
             num_parts = 1
             
-        # 3. Generate pre-signed part upload URLs
+        # 3. Generate pre-signed part upload URLs (6-hour expiration)
         parts = []
         for part_num in range(1, num_parts + 1):
             url = storage.generate_presigned_upload_part_url(
                 remote_name=remote_path,
                 upload_id=upload_id,
-                part_number=part_num
+                part_number=part_num,
+                expiration=DEFAULT_UPLOAD_PART_EXPIRATION,
             )
             parts.append({
                 "PartNumber": part_num,
@@ -616,6 +812,70 @@ def initialize_multipart(match_id: str, init_data: MultipartInit, current_user: 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to initialize upload: {str(e)}"
+        )
+
+
+@app.post("/api/matches/{match_id}/upload/refresh-urls")
+def refresh_multipart_urls(
+    match_id: str,
+    refresh_data: MultipartRefreshUrls,
+    current_user: dict = Depends(get_current_user),
+):
+    """Regenerates fresh 6-hour pre-signed upload URLs for all or selected multipart upload parts."""
+    record = db.get_match(match_id)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Match with ID {match_id} not found."
+        )
+    match = Match.model_validate(record)
+    _verify_match_owner(match, current_user)
+
+    if refresh_data.file_size < 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="file_size must be non-negative."
+        )
+
+    ext = _validate_video_extension(refresh_data.original_filename)
+
+    chunk_size = 50 * 1024 * 1024
+    num_parts = max(1, (refresh_data.file_size + chunk_size - 1) // chunk_size)
+    if refresh_data.part_numbers is not None:
+        target_parts = sorted({p for p in refresh_data.part_numbers if 1 <= p <= num_parts})
+        if not target_parts:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No valid part_numbers provided for this file size."
+            )
+    else:
+        target_parts = list(range(1, num_parts + 1))
+
+    user_prefix = _get_user_storage_prefix(match)
+    unique_storage_name = f"{user_prefix}/{match_id}{ext}"
+    remote_path = f"uploads/{unique_storage_name}"
+
+    try:
+        parts = []
+        for part_num in target_parts:
+            url = storage.generate_presigned_upload_part_url(
+                remote_name=remote_path,
+                upload_id=refresh_data.upload_id,
+                part_number=part_num,
+                expiration=DEFAULT_UPLOAD_PART_EXPIRATION,
+            )
+            parts.append({
+                "PartNumber": part_num,
+                "UploadUrl": url
+            })
+        return {
+            "upload_id": refresh_data.upload_id,
+            "parts": parts,
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to refresh upload URLs: {str(e)}"
         )
 
 from fastapi.responses import FileResponse, StreamingResponse
@@ -934,9 +1194,43 @@ def process_post_upload_tasks(match_id: str, remote_path: str, local_file_path: 
                     except OSError as cleanup_err:
                         logger.warning(f"Failed to remove temporary S3 file {temp_path}: {cleanup_err}")
 
+def _is_no_such_upload_error(exc: Exception) -> bool:
+    """Returns True if an exception indicates S3 NoSuchUpload (e.g., already completed)."""
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        code = str(resp.get("Error", {}).get("Code", ""))
+        if code == "NoSuchUpload":
+            return True
+    return "NoSuchUpload" in str(exc)
+
+
+def _enqueue_post_upload_if_durable(match_id: str, remote_path: str, local_file_path: str) -> None:
+    """Enqueues a durable post_upload job, recording failure state on the match if enqueueing fails."""
+    try:
+        _get_job_repo().enqueue_job(
+            job_type="post_upload",
+            match_id=match_id,
+            priority=2,
+            dedup_key=f"post_upload:{match_id}",
+            payload={
+                "remote_path": remote_path,
+                "local_file_path": local_file_path,
+            },
+        )
+    except Exception as e:
+        logger.error(f"Failed to enqueue durable post_upload job for match {match_id}: {e}")
+        try:
+            db.update_match_fields(match_id, {
+                "post_processing_status": "failed",
+                "post_processing_stage": "Failed to queue optimization",
+            })
+        except Exception as db_err:
+            logger.warning(f"Failed to update post_processing_status after enqueue error for {match_id}: {db_err}")
+
+
 @app.post("/api/matches/{match_id}/upload/complete")
 def complete_multipart(match_id: str, complete_data: MultipartComplete, background_tasks: BackgroundTasks, current_user: dict = Depends(get_current_user)):
-    """Completes the multipart upload by assembling the chunks and queuing post-processing tasks."""
+    """Completes the multipart upload idempotently and queues post-processing tasks."""
     record = db.get_match(match_id)
     if not record:
         raise HTTPException(
@@ -948,10 +1242,31 @@ def complete_multipart(match_id: str, complete_data: MultipartComplete, backgrou
     _verify_match_owner(match, current_user)
     
     orig_filename = complete_data.original_filename
-    ext = os.path.splitext(orig_filename)[1].lower() or ".mp4"
+    ext = _validate_video_extension(orig_filename)
     user_prefix = _get_user_storage_prefix(match)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
     remote_path = f"uploads/{unique_storage_name}"
+
+    local_base = getattr(storage, "base_dir", "storage")
+    local_file_path = os.path.join(local_base, remote_path)
+    durable = is_durable_worker_enabled()
+    active_or_done_statuses = ("queued", "processing", "completed")
+
+    # Idempotency check: if already recorded and present in storage, succeed without re-completing
+    if match.video_filename == unique_storage_name and storage.object_exists(remote_path):
+        if durable and match.post_processing_status not in active_or_done_statuses:
+            db.update_match_fields(match_id, {
+                "post_processing_status": "queued",
+                "post_processing_stage": "Queued for optimization",
+            })
+            _enqueue_post_upload_if_durable(match_id, remote_path, local_file_path)
+        return {
+            "id": match_id,
+            "video_filename": unique_storage_name,
+            "original_filename": match.original_filename or orig_filename,
+            "status": "upload_successful",
+            "idempotent": True,
+        }
     
     # Convert Pydantic parts to raw dict list for boto3/local uploader
     parts_list = [p.model_dump() for p in complete_data.parts]
@@ -967,22 +1282,52 @@ def complete_multipart(match_id: str, complete_data: MultipartComplete, backgrou
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Failed to finalize video upload. The storage provider returned success=False."
             )
+    except HTTPException:
+        raise
     except Exception as e:
+        if _is_no_such_upload_error(e) and storage.object_exists(remote_path):
+            video_missing = match.video_filename != unique_storage_name
+            needs_durable_enqueue = durable and match.post_processing_status not in active_or_done_statuses
+            if video_missing or needs_durable_enqueue:
+                fields = {}
+                if video_missing:
+                    fields["video_filename"] = unique_storage_name
+                    fields["original_filename"] = orig_filename
+                if needs_durable_enqueue:
+                    fields["post_processing_status"] = "queued"
+                    fields["post_processing_stage"] = "Queued for optimization"
+                db.update_match_fields(match_id, fields)
+                if durable:
+                    _enqueue_post_upload_if_durable(match_id, remote_path, local_file_path)
+                elif video_missing:
+                    background_tasks.add_task(process_post_upload_tasks, match_id, remote_path, local_file_path)
+            return {
+                "id": match_id,
+                "video_filename": unique_storage_name,
+                "original_filename": match.original_filename or orig_filename,
+                "status": "upload_successful",
+                "idempotent": True,
+            }
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to finalize video upload: {str(e)}"
         )
 
     # Update match database metadata immediately using targeted partial update
-    db.update_match_fields(match_id, {
+    fields_to_update = {
         "video_filename": unique_storage_name,
         "original_filename": orig_filename,
-    })
+    }
+    if durable:
+        fields_to_update["post_processing_status"] = "queued"
+        fields_to_update["post_processing_stage"] = "Queued for optimization"
+    db.update_match_fields(match_id, fields_to_update)
 
-    # Schedule FastStart optimization and metadata extraction in background
-    local_base = getattr(storage, "base_dir", "storage")
-    local_file_path = os.path.join(local_base, remote_path)
-    background_tasks.add_task(process_post_upload_tasks, match_id, remote_path, local_file_path)
+    # Schedule FastStart optimization and metadata extraction
+    if durable:
+        _enqueue_post_upload_if_durable(match_id, remote_path, local_file_path)
+    else:
+        background_tasks.add_task(process_post_upload_tasks, match_id, remote_path, local_file_path)
 
     return {
         "id": match_id,
@@ -994,13 +1339,16 @@ def complete_multipart(match_id: str, complete_data: MultipartComplete, backgrou
 @app.get("/api/matches/{match_id}/upload/parts")
 def list_parts(match_id: str, upload_id: str, original_filename: str, current_user: dict = Depends(get_current_user)):
     """Lists already uploaded parts for an active multipart upload session."""
-    try:
-        record = db.get_match(match_id)
-        match = Match.model_validate(record) if record else None
-    except Exception:
-        match = None
-    user_prefix = _get_user_storage_prefix(match or current_user)
-    ext = os.path.splitext(original_filename)[1].lower() or ".mp4"
+    record = db.get_match(match_id)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Match with ID {match_id} not found."
+        )
+    match = Match.model_validate(record)
+    _verify_match_owner(match, current_user)
+    user_prefix = _get_user_storage_prefix(match)
+    ext = _validate_video_extension(original_filename)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
     remote_path = f"uploads/{unique_storage_name}"
     
@@ -1061,6 +1409,23 @@ def stream_match_video(match_id: str, request: Request):
     else:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to stream video content.")
 
+def _schedule_match_previews(match_id: str, background_tasks: BackgroundTasks) -> None:
+    """Enqueues durable preview generation when enabled, otherwise schedules legacy in-process generation."""
+    if is_durable_worker_enabled():
+        try:
+            _get_job_repo().enqueue_job(
+                job_type="preview",
+                match_id=match_id,
+                priority=3,
+                dedup_key=f"preview:{match_id}",
+                payload={"match_id": match_id},
+            )
+        except Exception as e:
+            logger.warning(f"Failed to enqueue durable preview job for match {match_id}: {e}")
+    else:
+        background_tasks.add_task(enqueue_match_previews, match_id)
+
+
 @app.api_route("/api/matches/{match_id}/preview", methods=["GET", "HEAD"])
 def stream_match_preview(match_id: str, request: Request, background_tasks: BackgroundTasks, res: Optional[str] = Query(None)):
     """Serves the 480p or 720p scaled-down preview video or falls back to the original video stream."""
@@ -1077,16 +1442,16 @@ def stream_match_preview(match_id: str, request: Request, background_tasks: Back
     target_filename = None
     queued_preview = False
 
+    height = record.get("height")
     if res == "480p":
         target_filename = preview_480 or preview_720
-        if not preview_480:
-            background_tasks.add_task(enqueue_match_previews, match_id)
+        if not preview_480 and ((height or 0) > 480 or not height):
+            _schedule_match_previews(match_id, background_tasks)
             queued_preview = True
     else:  # 720p or default
         target_filename = preview_720 or preview_480
-        height = record.get("height")
         if res in (None, "720p") and not preview_720 and ((height or 0) > 720 or not height):
-            background_tasks.add_task(enqueue_match_previews, match_id)
+            _schedule_match_previews(match_id, background_tasks)
             queued_preview = True
 
     if target_filename:
@@ -1120,8 +1485,13 @@ def stream_match_preview(match_id: str, request: Request, background_tasks: Back
                 return StreamingResponse(stream_data["iter"], status_code=stream_data["status_code"], headers=headers)
 
     # Fall back to standard match video stream and auto-trigger preview generation in background
-    if not queued_preview:
-        background_tasks.add_task(enqueue_match_previews, match_id)
+    needs_preview_for_res = (
+        ((height or 0) > 480 or not height)
+        if res == "480p"
+        else ((height or 0) > 720 or not height)
+    )
+    if not queued_preview and needs_preview_for_res:
+        _schedule_match_previews(match_id, background_tasks)
     return stream_match_video(match_id, request)
 
 @app.get("/api/matches/{match_id}/thumbnail")
@@ -1135,21 +1505,35 @@ def get_match_thumbnail(match_id: str, time: float = 0.0):
     if not match.video_filename:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Match does not have an uploaded video yet.")
         
-    local_base = getattr(storage, "base_dir", "storage")
-    local_path = os.path.join(local_base, "uploads", match.video_filename)
-    if not os.path.exists(local_path):
-        # If running in S3 mode (or file not present locally), fetch from storage provider
-        success_download = storage.download_file(f"uploads/{match.video_filename}", local_path)
-        if not success_download or not os.path.exists(local_path):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video file missing on server or storage bucket.")
+    from app.storage import S3StorageProvider
+    is_s3 = isinstance(storage, S3StorageProvider) or os.getenv("STORAGE_TYPE") == "s3"
 
-        
-    temp_thumb_dir = os.path.join(local_base, "temp_thumbs")
+    temp_thumb_dir = os.path.join(tempfile.gettempdir(), "tt_thumbs")
+    os.makedirs(temp_thumb_dir, exist_ok=True)
     thumb_path = os.path.join(temp_thumb_dir, f"{match_id}_{int(time * 100)}.jpg")
     
     if not os.path.exists(thumb_path):
+        if is_s3:
+            video_source = storage.get_download_url(f"uploads/{match.video_filename}", expiration=600)
+            if not video_source:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Video file missing on server or storage bucket."
+                )
+        else:
+            local_base = getattr(storage, "base_dir", "storage")
+            local_path = os.path.join(local_base, "uploads", match.video_filename)
+            if not os.path.exists(local_path):
+                success_download = storage.download_file(f"uploads/{match.video_filename}", local_path)
+                if not success_download or not os.path.exists(local_path):
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Video file missing on server or storage bucket."
+                    )
+            video_source = local_path
+
         from app.video_utils import generate_frame_thumbnail
-        success = generate_frame_thumbnail(local_path, thumb_path, timestamp=time)
+        success = generate_frame_thumbnail(video_source, thumb_path, timestamp=time)
         if not success:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1160,12 +1544,23 @@ def get_match_thumbnail(match_id: str, time: float = 0.0):
 
 
 @app.post("/api/matches/{match_id}/upload/abort")
-def abort_multipart(match_id: str, upload_id: str, original_filename: str):
+def abort_multipart(
+    match_id: str,
+    upload_id: str,
+    original_filename: str,
+    current_user: dict = Depends(get_current_user),
+):
     """Aborts a multipart upload and deletes all uploaded temporary chunks."""
     record = db.get_match(match_id)
-    match = Match.model_validate(record) if record else None
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Match with ID {match_id} not found."
+        )
+    match = Match.model_validate(record)
+    _verify_match_owner(match, current_user)
     user_prefix = _get_user_storage_prefix(match)
-    ext = os.path.splitext(original_filename)[1].lower() or ".mp4"
+    ext = _validate_video_extension(original_filename)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
     remote_path = f"uploads/{unique_storage_name}"
     
@@ -1208,6 +1603,12 @@ def delete_match(match_id: str, current_user: dict = Depends(get_current_user)):
         )
     match = Match.model_validate(record)
     _verify_match_owner(match, current_user)
+
+    if is_durable_worker_enabled():
+        try:
+            _get_job_repo().request_cancel(match_id=match_id)
+        except Exception as e:
+            logger.warning(f"Failed to cancel background jobs before deleting match {match_id}: {e}")
     
     # Delete associated files from storage (deduplicated)
     keys_to_delete = []

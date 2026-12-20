@@ -64,8 +64,14 @@ class SQLiteRepository(DatabaseRepository):
     def _get_connection(self):
         if self.db_path != ":memory:" and os.path.dirname(self.db_path):
             os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row  # Access columns by name
+        if self.db_path != ":memory:":
+            try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA busy_timeout=30000;")
+            except sqlite3.Error:
+                pass
         return conn
 
     def _init_db(self):
@@ -89,7 +95,9 @@ class SQLiteRepository(DatabaseRepository):
                     height INTEGER,
                     rendered_video_filename TEXT,
                     preview_video_filename TEXT,
-                    preview_video_480p_filename TEXT
+                    preview_video_480p_filename TEXT,
+                    post_processing_status TEXT,
+                    post_processing_stage TEXT
                 )
             """)
             existing_cols = [row[1] for row in conn.execute("PRAGMA table_info(matches)").fetchall()]
@@ -104,7 +112,9 @@ class SQLiteRepository(DatabaseRepository):
                 ("events", "TEXT DEFAULT '[]'"),
                 ("renders", "TEXT DEFAULT '[]'"),
                 ("owner_id", "TEXT"),
-                ("first_server", "TEXT DEFAULT 'player1'")
+                ("first_server", "TEXT DEFAULT 'player1'"),
+                ("post_processing_status", "TEXT"),
+                ("post_processing_stage", "TEXT"),
             ]:
                 if col not in existing_cols:
                     conn.execute(f"ALTER TABLE matches ADD COLUMN {col} {col_type}")
@@ -120,9 +130,10 @@ class SQLiteRepository(DatabaseRepository):
                 INSERT OR REPLACE INTO matches (
                     id, owner_username, owner_id, name, player1, player2, first_server, created_at,
                     video_filename, original_filename, events, renders,
-                    fps, duration, width, height, rendered_video_filename, preview_video_filename, preview_video_480p_filename
+                    fps, duration, width, height, rendered_video_filename, preview_video_filename,
+                    preview_video_480p_filename, post_processing_status, post_processing_stage
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     match_data["id"],
@@ -143,7 +154,9 @@ class SQLiteRepository(DatabaseRepository):
                     match_data.get("height"),
                     match_data.get("rendered_video_filename"),
                     match_data.get("preview_video_filename"),
-                    match_data.get("preview_video_480p_filename")
+                    match_data.get("preview_video_480p_filename"),
+                    match_data.get("post_processing_status"),
+                    match_data.get("post_processing_stage"),
                 )
             )
             conn.commit()
@@ -247,6 +260,8 @@ class SQLiteRepository(DatabaseRepository):
         "height",
         "preview_video_filename",
         "preview_video_480p_filename",
+        "post_processing_status",
+        "post_processing_stage",
     }
 
     def update_match_fields(self, match_id: str, fields: dict) -> Optional[dict]:
@@ -335,7 +350,11 @@ class DynamoDBRepository(DatabaseRepository):
             "events": match_data.get("events") or [],
             "renders": match_data.get("renders") or []
         }
-        for attr in ("fps", "duration", "width", "height", "rendered_video_filename", "preview_video_filename", "preview_video_480p_filename"):
+        for attr in (
+            "fps", "duration", "width", "height",
+            "rendered_video_filename", "preview_video_filename", "preview_video_480p_filename",
+            "post_processing_status", "post_processing_stage",
+        ):
             if attr in match_data and match_data[attr] is not None:
                 item[attr] = match_data[attr]
 
@@ -444,6 +463,8 @@ class DynamoDBRepository(DatabaseRepository):
         "height",
         "preview_video_filename",
         "preview_video_480p_filename",
+        "post_processing_status",
+        "post_processing_stage",
     }
 
     def update_match_fields(self, match_id: str, fields: dict) -> Optional[dict]:

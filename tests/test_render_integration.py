@@ -13,6 +13,7 @@ os.environ["LOCAL_STORAGE_DIR"] = "storage_test_render"
 os.environ["SQLITE_DB_PATH"] = "storage_test_render/metadata.db"
 
 from app.main import app, db, storage
+import app.main as main_mod
 from app.models import Match, Event, RenderJob, RenderOptions
 from app.render_adapter import execute_render_job, update_render_job_status
 from fastapi.testclient import TestClient
@@ -26,6 +27,8 @@ class TestRenderIntegration(unittest.TestCase):
     def setUp(self):
         os.makedirs("storage_test_render", exist_ok=True)
         db._init_db()
+        if main_mod.job_repo is not None and hasattr(main_mod.job_repo, "_init_db"):
+            main_mod.job_repo._init_db()
         self.match_id = "test_render_match_789"
         self.match = Match(
             id=self.match_id,
@@ -63,9 +66,8 @@ class TestRenderIntegration(unittest.TestCase):
         self.assertEqual(res2.status_code, 400)
         self.assertIn("without an uploaded raw video", res2.json()["detail"])
 
-    @patch("app.main.execute_render_job")
-    def test_create_and_list_render_jobs(self, mock_execute_job):
-        """Verify triggering render job creates entry in match.renders and queues background task."""
+    def test_create_and_list_render_jobs(self):
+        """Verify triggering render job creates entry in match.renders and enqueues durable job."""
         payload = {
             "type": "full_match",
             "label": "Full Scored Match Test",
@@ -82,9 +84,13 @@ class TestRenderIntegration(unittest.TestCase):
 
         render_id = job_json["id"]
         self.assertIsNotNone(render_id)
-        self.assertEqual(job_json["status"], "rendering")
+        self.assertEqual(job_json["status"], "queued")
         self.assertEqual(job_json["options"]["include_scoreboard"], True)
         self.assertEqual(job_json["options"]["include_game_cards"], True)
+
+        # Verify durable job was enqueued in job repository
+        queued_jobs = main_mod._get_job_repo().list_jobs(match_id=self.match_id, job_type="render")
+        self.assertTrue(any(j["render_id"] == render_id and j["status"] == "queued" for j in queued_jobs))
 
         # Verify job is listed in GET /renders
         list_res = self.client.get(f"/api/matches/{self.match_id}/renders")

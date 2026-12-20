@@ -1,6 +1,7 @@
 import React from 'react';
 import { RenderJob } from '../types';
-import { Play, Download, Trash2, Film, AlertCircle, XCircle, RefreshCw, Star, Zap } from 'lucide-react';
+import { Play, Download, Trash2, Film, AlertCircle, XCircle, RefreshCw, Star, Zap, Clock } from 'lucide-react';
+import { Badge } from './ui';
 
 interface RenderHistoryProps {
     renders: RenderJob[];
@@ -50,9 +51,20 @@ export const RenderHistory: React.FC<RenderHistoryProps> = ({
 
             <div className="renders-list">
                 {sortedRenders.map((render) => {
+                    const stageLower = (render.stage || '').toLowerCase();
                     const isCompleted = render.status === 'completed';
-                    const isRendering = render.status === 'rendering' || render.status === 'pending';
                     const isFailed = render.status === 'failed';
+                    const isInProgress =
+                        render.status === 'queued' ||
+                        render.status === 'pending' ||
+                        render.status === 'rendering';
+                    const isQueued =
+                        render.status === 'queued' ||
+                        (render.status === 'pending' && stageLower.includes('queued'));
+                    const isResuming =
+                        isInProgress &&
+                        !isQueued &&
+                        (stageLower.includes('paused') || stageLower.includes('resum'));
                     const isPreviewing = activePreviewUrl === render.video_url;
 
                     const formattedUtc = render.created_at ? (
@@ -89,10 +101,20 @@ export const RenderHistory: React.FC<RenderHistoryProps> = ({
                                 </div>
 
                                 <div className="render-status-badge">
-                                    {isRendering && (
-                                        <span className="status-pill status-rendering">
-                                            <RefreshCw size={12} className="spin-icon" /> Rendering
-                                        </span>
+                                    {isQueued && (
+                                        <Badge variant="warning" icon={<Clock size={12} />}>
+                                            Queued
+                                        </Badge>
+                                    )}
+                                    {isResuming && (
+                                        <Badge variant="warning" icon={<RefreshCw size={12} />}>
+                                            Resuming
+                                        </Badge>
+                                    )}
+                                    {isInProgress && !isQueued && !isResuming && (
+                                        <Badge variant="rendering" icon={<RefreshCw size={12} className="spin-icon" />}>
+                                            Rendering
+                                        </Badge>
                                     )}
                                     {isCompleted && (
                                         <div className="render-metrics-group">
@@ -106,20 +128,20 @@ export const RenderHistory: React.FC<RenderHistoryProps> = ({
                                                     <Zap size={11} /> {formatDuration(render.render_duration_seconds)}
                                                 </span>
                                             )}
-                                            <span className="status-pill status-completed">
+                                            <Badge variant="completed">
                                                 Completed
-                                            </span>
+                                            </Badge>
                                         </div>
                                     )}
                                     {isFailed && (
-                                        <span className="status-pill status-failed">
-                                            <AlertCircle size={12} /> Failed
-                                        </span>
+                                        <Badge variant="failed" icon={<AlertCircle size={12} />}>
+                                            Failed
+                                        </Badge>
                                     )}
                                 </div>
                             </div>
 
-                            {isRendering && (
+                            {isInProgress && (
                                 <div className="render-progress-section">
                                     <div className="progress-bar">
                                         <div className="progress-fill" style={{ width: `${render.progress}%` }} />
@@ -138,7 +160,7 @@ export const RenderHistory: React.FC<RenderHistoryProps> = ({
                             )}
 
                             <div className="render-actions">
-                                {isRendering && onCancelRender && (
+                                {isInProgress && onCancelRender && (
                                     <button
                                         type="button"
                                         className="action-btn cancel-render-btn"

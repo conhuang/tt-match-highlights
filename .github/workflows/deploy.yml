@@ -68,6 +68,43 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect Whether Worker Restart Can Be Skipped
+        id: detect-changes
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          SKIP_WORKER_RESTART="false"
+          if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            if CHANGED_FILES=$(git diff --name-only "$BEFORE_SHA" "$AFTER_SHA" 2>/dev/null) && [ -n "$CHANGED_FILES" ]; then
+              echo "Changed files between $BEFORE_SHA and $AFTER_SHA:"
+              echo "$CHANGED_FILES"
+              ONLY_NON_WORKER="true"
+              while IFS= read -r file; do
+                [ -z "$file" ] && continue
+                case "$file" in
+                  frontend/*|docs/*)
+                    ;;
+                  *)
+                    ONLY_NON_WORKER="false"
+                    break
+                    ;;
+                esac
+              done <<< "$CHANGED_FILES"
+              if [ "$ONLY_NON_WORKER" = "true" ]; then
+                SKIP_WORKER_RESTART="true"
+              fi
+            else
+              echo "Could not compute non-empty git diff; defaulting SKIP_WORKER_RESTART=false."
+            fi
+          else
+            echo "No valid previous SHA (initial push); defaulting SKIP_WORKER_RESTART=false."
+          fi
+          echo "skip_worker_restart=${SKIP_WORKER_RESTART}" >> "$GITHUB_OUTPUT"
+          echo "Determined SKIP_WORKER_RESTART=${SKIP_WORKER_RESTART}"
 
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -98,18 +135,22 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-
       - name: Deploy to EC2 Server via AWS SSM & Verify Success
         env:
           AWS_REGION: ${{ env.AWS_REGION }}
           EC2_INSTANCE_ID: ${{ env.EC2_INSTANCE_ID }}
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           ECR_REPOSITORY: ${{ env.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
           GIT_COMMIT_SHA: ${{ github.sha }}
           S3_BUCKET_NAME: "tt-video-editor-storage"
           DYNAMODB_TABLE_NAME: "tt_video_editor_matches"
+          DYNAMODB_JOBS_TABLE_NAME: "tt_video_editor_jobs"
+          USE_DURABLE_WORKER: "true"
+          SKIP_WORKER_RESTART: ${{ steps.detect-changes.outputs.skip_worker_restart }}
           ALLOWED_BETA_EMAILS: ${{ vars.ALLOWED_BETA_EMAILS || secrets.ALLOWED_BETA_EMAILS }}
+          ADMIN_EMAILS: ${{ vars.ADMIN_EMAILS || secrets.ADMIN_EMAILS }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
         run: |
           chmod +x ./deploy.sh
           ./deploy.sh
-

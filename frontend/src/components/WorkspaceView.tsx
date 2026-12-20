@@ -1,11 +1,13 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { Match, MatchEvent, RenderOptions } from '../types';
+import { Match, MatchEvent, RenderOptions, SaveStatus } from '../types';
 import { WorkspaceHeader } from './WorkspaceHeader';
 import { VideoSection } from './VideoSection';
 import { StatusPanel } from './StatusPanel';
 import { SidebarLogs } from './SidebarLogs';
 import { RenderHistory } from './RenderHistory';
 import { MatchStatsView } from './MatchStatsView';
+import { Card, Badge, Button } from './ui';
+import { AlertTriangle, RotateCcw, Trash2 } from 'lucide-react';
 import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
 import {
     fetchMatch,
@@ -22,6 +24,66 @@ import { FirstServerCard } from './FirstServerCard';
 const AUTOSAVE_DEBOUNCE_MS = 400;
 const VIDEO_RECOVERY_COOLDOWN_MS = 15000;
 const MAX_VIDEO_RECOVERY_ATTEMPTS = 2;
+const POST_PROCESSING_POLL_INTERVAL_MS = 5000;
+const UNSAVED_EVENTS_PREFIX = 'tt_unsaved_events_';
+
+interface UnsavedEventsBackup {
+    matchId: string;
+    events: MatchEvent[];
+    updatedAt: number;
+}
+
+function getUnsavedEventsKey(matchId: string): string {
+    return `${UNSAVED_EVENTS_PREFIX}${matchId}`;
+}
+
+function readUnsavedEventsBackup(matchId: string): { events: MatchEvent[]; updatedAt: number } | null {
+    try {
+        const raw = localStorage.getItem(getUnsavedEventsKey(matchId));
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || !Array.isArray(parsed.events) || typeof parsed.updatedAt !== 'number') {
+            return null;
+        }
+        return { events: parsed.events, updatedAt: parsed.updatedAt };
+    } catch {
+        return null;
+    }
+}
+
+function writeUnsavedEventsBackup(matchId: string, events: MatchEvent[]): void {
+    try {
+        localStorage.setItem(
+            getUnsavedEventsKey(matchId),
+            JSON.stringify({ events, updatedAt: Date.now() })
+        );
+    } catch {
+        // Ignore storage quota or privacy mode errors
+    }
+}
+
+function clearUnsavedEventsBackup(matchId: string): void {
+    try {
+        localStorage.removeItem(getUnsavedEventsKey(matchId));
+    } catch {
+        // Ignore storage errors
+    }
+}
+
+function normalizeEventsForComparison(events: MatchEvent[]) {
+    return events.map(e => ({
+        start: e.start,
+        end: e.end,
+        winner: e.winner ?? null,
+        timeout_player: e.timeout_player ?? null,
+        isHighlight: Boolean(e.isHighlight),
+        game: e.game ?? null
+    }));
+}
+
+function eventsAreEqual(a: MatchEvent[], b: MatchEvent[]): boolean {
+    return JSON.stringify(normalizeEventsForComparison(a)) === JSON.stringify(normalizeEventsForComparison(b));
+}
 
 interface WorkspaceViewProps {
     currentMatch: Match;
@@ -200,7 +262,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
     // Polling for active render jobs progress — keyed strictly on match ID + boolean active flag
     const hasActiveRender = Boolean(
-        currentMatch.renders?.some(r => r.status === 'rendering' || r.status === 'pending')
+        currentMatch.renders?.some(r => r.status === 'rendering' || r.status === 'pending' || r.status === 'queued')
     );
 
     useEffect(() => {
@@ -222,8 +284,48 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         return () => clearInterval(interval);
     }, [currentMatch.id, hasActiveRender, onMatchUpdated]);
 
-    // Debounced, sequenced autosave with in-flight flush tracking & per-match isolation
-    const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');
+    // Poll match metadata (without refreshing S3 video URLs) while FastStart/previews are running
+    const isPostProcessing =
+        currentMatch.post_processing_status === 'queued' ||
+        currentMatch.post_processing_status === 'processing';
+
+    useEffect(() => {
+        if (!isPostProcessing) return;
+
+        const targetMatchId = currentMatch.id;
+        let cancelled = false;
+        const interval = setInterval(async () => {
+            try {
+                const refreshed = await fetchMatch(targetMatchId, { refreshUrls: false });
+                if (cancelled) return;
+                onMatchUpdated(prev => {
+                    if (prev.id !== targetMatchId) return prev;
+                    return {
+                        ...prev,
+                        post_processing_status: refreshed.post_processing_status ?? null,
+                        post_processing_stage: refreshed.post_processing_stage ?? null,
+                        preview_video_filename: refreshed.preview_video_filename ?? prev.preview_video_filename,
+                        preview_video_480p_filename: refreshed.preview_video_480p_filename ?? prev.preview_video_480p_filename,
+                        fps: refreshed.fps ?? prev.fps,
+                        duration: refreshed.duration ?? prev.duration,
+                        width: refreshed.width ?? prev.width,
+                        height: refreshed.height ?? prev.height
+                    };
+                }, targetMatchId);
+            } catch (err) {
+                console.error('Post-processing polling error:', err);
+            }
+        }, POST_PROCESSING_POLL_INTERVAL_MS);
+
+        return () => {
+            cancelled = true;
+            clearInterval(interval);
+        };
+    }, [currentMatch.id, isPostProcessing, onMatchUpdated]);
+
+    // Debounced, sequenced autosave with in-flight flush tracking, per-match isolation & localStorage backup
+    const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
+    const [unsavedBackup, setUnsavedBackup] = useState<UnsavedEventsBackup | null>(null);
     const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const savedResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const saveSeqByMatchRef = useRef<Record<string, number>>({});
@@ -233,6 +335,28 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     const inFlightSaveMatchIdRef = useRef<string | null>(null);
     const matchIdRef = useRef<string>(currentMatch.id);
     matchIdRef.current = currentMatch.id;
+    const currentEventsRef = useRef<MatchEvent[]>(currentMatch.events);
+    currentEventsRef.current = currentMatch.events;
+
+    // On match load/switch, check if an unsaved localStorage backup exists that differs from server events
+    useEffect(() => {
+        const targetMatchId = currentMatch.id;
+        const backup = readUnsavedEventsBackup(targetMatchId);
+        if (!backup) {
+            setUnsavedBackup(null);
+            return;
+        }
+        if (eventsAreEqual(backup.events, currentEventsRef.current)) {
+            clearUnsavedEventsBackup(targetMatchId);
+            setUnsavedBackup(null);
+            return;
+        }
+        setUnsavedBackup({
+            matchId: targetMatchId,
+            events: backup.events,
+            updatedAt: backup.updatedAt
+        });
+    }, [currentMatch.id]);
 
     const persistEventsNow = useCallback((
         targetMatchId: string,
@@ -256,12 +380,22 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             try {
                 const result = await saveMatchEvents(targetMatchId, eventsToSave, {
                     signal: controller?.signal,
-                    keepalive: options?.keepalive
+                    keepalive: options?.keepalive,
+                    onRetry: () => {
+                        if (
+                            targetMatchId === matchIdRef.current &&
+                            reqSeq === (saveSeqByMatchRef.current[targetMatchId] || 0)
+                        ) {
+                            setSaveStatus('retrying');
+                        }
+                    }
                 });
                 // Ignore stale out-of-order responses if newer local edits happened for this match
                 if (reqSeq !== (saveSeqByMatchRef.current[targetMatchId] || 0)) {
                     return;
                 }
+                clearUnsavedEventsBackup(targetMatchId);
+                setUnsavedBackup(prev => (prev?.matchId === targetMatchId ? null : prev));
                 onMatchUpdated(
                     prev => (prev.id !== result.id ? prev : mergeMatchPreservingUrls(prev, result)),
                     targetMatchId
@@ -341,6 +475,9 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
     const autoSave = useCallback((updatedEvents: MatchEvent[], immediate: boolean = false) => {
         const targetMatchId = currentMatch.id;
+        writeUnsavedEventsBackup(targetMatchId, updatedEvents);
+        setUnsavedBackup(prev => (prev?.matchId === targetMatchId ? null : prev));
+
         onMatchUpdated(prev => (prev.id !== targetMatchId ? prev : {
             ...prev,
             events: updatedEvents
@@ -371,6 +508,25 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             }
         }, AUTOSAVE_DEBOUNCE_MS);
     }, [currentMatch.id, onMatchUpdated, persistEventsNow]);
+
+    const handleRetrySave = useCallback(() => {
+        const eventsToSave = pendingSaveRef.current?.matchId === currentMatch.id
+            ? pendingSaveRef.current.events
+            : currentMatch.events;
+        autoSave(eventsToSave, true);
+    }, [currentMatch.id, currentMatch.events, autoSave]);
+
+    const handleRestoreBackup = useCallback(() => {
+        if (!unsavedBackup || unsavedBackup.matchId !== currentMatch.id) return;
+        const eventsToRestore = unsavedBackup.events;
+        setUnsavedBackup(null);
+        autoSave(eventsToRestore, true);
+    }, [unsavedBackup, currentMatch.id, autoSave]);
+
+    const handleDiscardBackup = useCallback(() => {
+        clearUnsavedEventsBackup(currentMatch.id);
+        setUnsavedBackup(null);
+    }, [currentMatch.id]);
 
     // Flush any debounced events if the tab closes or WorkspaceView unmounts
     useEffect(() => {
@@ -578,6 +734,46 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 onLogout={onLogout}
             />
 
+            {unsavedBackup && unsavedBackup.matchId === currentMatch.id && (
+                <Card variant="resume" className="unsaved-backup-card" role="alert">
+                    <div className="unsaved-backup-content">
+                        <div className="unsaved-backup-info">
+                            <Badge variant="warning" icon={<AlertTriangle size={12} />}>
+                                Unsaved Local Backup
+                            </Badge>
+                            <span className="unsaved-backup-text">
+                                Found {unsavedBackup.events.length} locally saved point{unsavedBackup.events.length === 1 ? '' : 's'} from{' '}
+                                {new Date(unsavedBackup.updatedAt).toLocaleString(undefined, {
+                                    month: 'short',
+                                    day: 'numeric',
+                                    hour: 'numeric',
+                                    minute: '2-digit'
+                                })}{' '}
+                                that differ from the server copy.
+                            </span>
+                        </div>
+                        <div className="unsaved-backup-actions">
+                            <Button
+                                variant="primary"
+                                size="sm"
+                                icon={<RotateCcw size={13} />}
+                                onClick={handleRestoreBackup}
+                            >
+                                Restore & Save
+                            </Button>
+                            <Button
+                                variant="secondary"
+                                size="sm"
+                                icon={<Trash2 size={13} />}
+                                onClick={handleDiscardBackup}
+                            >
+                                Discard Backup
+                            </Button>
+                        </div>
+                    </div>
+                </Card>
+            )}
+
             <div className="workspace-grid">
                 <div className="workspace-left">
                     <VideoSection
@@ -638,6 +834,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                         onUpdateWinner={handleUpdateWinner}
                         onDeleteEvent={handleDeleteEvent}
                         onSaveEvents={() => autoSave(currentMatch.events, true)}
+                        onRetrySave={handleRetrySave}
                         saveStatus={saveStatus}
                         getCurrentVideoTime={() => videoRef.current?.currentTime || 0}
                     />

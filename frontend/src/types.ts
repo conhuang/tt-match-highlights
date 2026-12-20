@@ -28,7 +28,7 @@ export interface RenderJob {
     label: string;
     filename?: string | null;
     options: RenderOptions;
-    status: 'pending' | 'rendering' | 'completed' | 'failed';
+    status: 'queued' | 'pending' | 'rendering' | 'completed' | 'failed';
     progress: number;
     stage: string;
     error?: string | null;
@@ -38,6 +38,8 @@ export interface RenderJob {
     video_duration_seconds?: number | null;
     video_url?: string | null;
 }
+
+export type SaveStatus = 'idle' | 'saving' | 'saved' | 'retrying' | 'failed';
 
 export interface PlayerServeStat {
     served_total: number;
@@ -105,6 +107,8 @@ export interface Match {
     duration?: number | null;
     width?: number | null;
     height?: number | null;
+    post_processing_status?: 'queued' | 'processing' | 'completed' | 'failed' | null;
+    post_processing_stage?: string | null;
 }
 
 export interface UploadPart {
@@ -134,4 +138,5 @@ export interface ResumeSession {
     player1: string;
     player2: string;
     parts: UploadPart[];
+    createdAt?: number;
 }
