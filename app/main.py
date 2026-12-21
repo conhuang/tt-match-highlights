@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Table Tennis Highlights API")
 
+DEFAULT_UPLOAD_PART_EXPIRATION = 21600  # 6 hours
 ALLOWED_VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".avi")
 
 
@@ -187,6 +188,12 @@ class MultipartComplete(BaseModel):
     upload_id: str
     parts: List[MultipartPart]
     original_filename: str
+
+class MultipartRefreshUrls(BaseModel):
+    upload_id: str
+    original_filename: str
+    file_size: int
+    part_numbers: Optional[List[int]] = None
 
 # --- Matches API Endpoints ---
 
@@ -603,13 +610,14 @@ def initialize_multipart(match_id: str, init_data: MultipartInit, current_user: 
         if num_parts == 0:
             num_parts = 1
             
-        # 3. Generate pre-signed part upload URLs
+        # 3. Generate pre-signed part upload URLs (6-hour expiration)
         parts = []
         for part_num in range(1, num_parts + 1):
             url = storage.generate_presigned_upload_part_url(
                 remote_name=remote_path,
                 upload_id=upload_id,
-                part_number=part_num
+                part_number=part_num,
+                expiration=DEFAULT_UPLOAD_PART_EXPIRATION,
             )
             parts.append({
                 "PartNumber": part_num,
@@ -626,6 +634,70 @@ def initialize_multipart(match_id: str, init_data: MultipartInit, current_user: 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to initialize upload: {str(e)}"
+        )
+
+
+@app.post("/api/matches/{match_id}/upload/refresh-urls")
+def refresh_multipart_urls(
+    match_id: str,
+    refresh_data: MultipartRefreshUrls,
+    current_user: dict = Depends(get_current_user),
+):
+    """Regenerates fresh 6-hour pre-signed upload URLs for all or selected multipart upload parts."""
+    record = db.get_match(match_id)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Match with ID {match_id} not found."
+        )
+    match = Match.model_validate(record)
+    _verify_match_owner(match, current_user)
+
+    if refresh_data.file_size < 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="file_size must be non-negative."
+        )
+
+    ext = _validate_video_extension(refresh_data.original_filename)
+
+    chunk_size = 50 * 1024 * 1024
+    num_parts = max(1, (refresh_data.file_size + chunk_size - 1) // chunk_size)
+    if refresh_data.part_numbers is not None:
+        target_parts = sorted({p for p in refresh_data.part_numbers if 1 <= p <= num_parts})
+        if not target_parts:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No valid part_numbers provided for this file size."
+            )
+    else:
+        target_parts = list(range(1, num_parts + 1))
+
+    user_prefix = _get_user_storage_prefix(match)
+    unique_storage_name = f"{user_prefix}/{match_id}{ext}"
+    remote_path = f"uploads/{unique_storage_name}"
+
+    try:
+        parts = []
+        for part_num in target_parts:
+            url = storage.generate_presigned_upload_part_url(
+                remote_name=remote_path,
+                upload_id=refresh_data.upload_id,
+                part_number=part_num,
+                expiration=DEFAULT_UPLOAD_PART_EXPIRATION,
+            )
+            parts.append({
+                "PartNumber": part_num,
+                "UploadUrl": url
+            })
+        return {
+            "upload_id": refresh_data.upload_id,
+            "parts": parts,
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to refresh upload URLs: {str(e)}"
         )
 
 from fastapi.responses import FileResponse, StreamingResponse
@@ -944,9 +1016,19 @@ def process_post_upload_tasks(match_id: str, remote_path: str, local_file_path: 
                     except OSError as cleanup_err:
                         logger.warning(f"Failed to remove temporary S3 file {temp_path}: {cleanup_err}")
 
+def _is_no_such_upload_error(exc: Exception) -> bool:
+    """Returns True if an exception indicates S3 NoSuchUpload (e.g., already completed)."""
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        code = str(resp.get("Error", {}).get("Code", ""))
+        if code == "NoSuchUpload":
+            return True
+    return "NoSuchUpload" in str(exc)
+
+
 @app.post("/api/matches/{match_id}/upload/complete")
 def complete_multipart(match_id: str, complete_data: MultipartComplete, background_tasks: BackgroundTasks, current_user: dict = Depends(get_current_user)):
-    """Completes the multipart upload by assembling the chunks and queuing post-processing tasks."""
+    """Completes the multipart upload idempotently and queues post-processing tasks."""
     record = db.get_match(match_id)
     if not record:
         raise HTTPException(
@@ -962,6 +1044,19 @@ def complete_multipart(match_id: str, complete_data: MultipartComplete, backgrou
     user_prefix = _get_user_storage_prefix(match)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
     remote_path = f"uploads/{unique_storage_name}"
+
+    local_base = getattr(storage, "base_dir", "storage")
+    local_file_path = os.path.join(local_base, remote_path)
+
+    # Idempotency check: if already recorded and present in storage, succeed without re-completing
+    if match.video_filename == unique_storage_name and storage.object_exists(remote_path):
+        return {
+            "id": match_id,
+            "video_filename": unique_storage_name,
+            "original_filename": match.original_filename or orig_filename,
+            "status": "upload_successful",
+            "idempotent": True,
+        }
     
     # Convert Pydantic parts to raw dict list for boto3/local uploader
     parts_list = [p.model_dump() for p in complete_data.parts]
@@ -977,7 +1072,23 @@ def complete_multipart(match_id: str, complete_data: MultipartComplete, backgrou
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Failed to finalize video upload. The storage provider returned success=False."
             )
+    except HTTPException:
+        raise
     except Exception as e:
+        if _is_no_such_upload_error(e) and storage.object_exists(remote_path):
+            if match.video_filename != unique_storage_name:
+                db.update_match_fields(match_id, {
+                    "video_filename": unique_storage_name,
+                    "original_filename": orig_filename,
+                })
+                background_tasks.add_task(process_post_upload_tasks, match_id, remote_path, local_file_path)
+            return {
+                "id": match_id,
+                "video_filename": unique_storage_name,
+                "original_filename": match.original_filename or orig_filename,
+                "status": "upload_successful",
+                "idempotent": True,
+            }
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to finalize video upload: {str(e)}"
@@ -990,8 +1101,6 @@ def complete_multipart(match_id: str, complete_data: MultipartComplete, backgrou
     })
 
     # Schedule FastStart optimization and metadata extraction in background
-    local_base = getattr(storage, "base_dir", "storage")
-    local_file_path = os.path.join(local_base, remote_path)
     background_tasks.add_task(process_post_upload_tasks, match_id, remote_path, local_file_path)
 
     return {

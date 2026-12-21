@@ -475,3 +475,38 @@
     border-top: 1px solid var(--card-border);
     margin-top: 1rem;
 }
+
+.workspace-action-btn {
+    flex: 1;
+}
+
+.save-status-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    margin-top: 0.75rem;
+    padding: 0.5rem 0.75rem;
+    border-radius: var(--radius-sm);
+    font-size: 0.78rem;
+    font-weight: 500;
+    border: 1px solid var(--card-border);
+}
+
+.save-status-banner.retrying {
+    background: var(--accent-amber-glow);
+    border-color: var(--accent-amber);
+    color: var(--accent-amber-light);
+}
+
+.save-status-banner.failed {
+    background: var(--accent-red-glow);
+    border-color: var(--accent-red);
+    color: var(--accent-red-light);
+}
+
+.save-status-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+}

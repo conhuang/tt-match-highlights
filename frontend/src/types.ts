@@ -125,6 +125,8 @@ export interface CreateMatchInput {
     player2: string;
 }
 
+export type SaveStatus = 'idle' | 'saving' | 'saved' | 'retrying' | 'failed';
+
 export interface ResumeSession {
     matchId: string;
     uploadId: string;
@@ -134,4 +136,5 @@ export interface ResumeSession {
     player1: string;
     player2: string;
     parts: UploadPart[];
+    createdAt?: number;
 }

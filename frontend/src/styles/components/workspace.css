@@ -441,3 +441,38 @@
     border: 1px solid var(--accent-blue-light);
     box-shadow: 0 0 8px rgba(59, 130, 246, 0.3);
 }
+
+/* Unsaved Local Backup Recovery Banner */
+.unsaved-backup-card {
+    margin-bottom: 1.25rem;
+    padding: 0.85rem 1.15rem;
+    border-color: var(--accent-amber);
+    background: var(--accent-amber-glow);
+}
+
+.unsaved-backup-content {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+}
+
+.unsaved-backup-info {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    color: var(--text-primary);
+    font-size: 0.85rem;
+}
+
+.unsaved-backup-text {
+    color: var(--text-primary);
+}
+
+.unsaved-backup-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
