@@ -139,6 +139,16 @@ def get_version():
         "timestamp": os.getenv("DEPLOYMENT_TIMESTAMP", "unknown")
     }
 
+
+@app.get("/api/health")
+def get_health():
+    """Unauthenticated readiness endpoint for blue-green deploy checks."""
+    return {
+        "status": "ok",
+        "version": os.getenv("APP_VERSION", "1.0.0"),
+        "commit": os.getenv("GIT_COMMIT_SHA", "development"),
+    }
+
 @app.get("/api/auth/verify")
 def verify_auth(current_user: dict = Depends(get_current_user)):
     """Verifies user authentication and email whitelist status."""
