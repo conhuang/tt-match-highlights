@@ -22,6 +22,29 @@ export interface RenderOptions {
     cpu_mode: boolean;
 }
 
+export type YouTubePrivacyStatus = 'private' | 'unlisted' | 'public';
+
+export interface YouTubeUploadInfo {
+    status: 'idle' | 'uploading' | 'completed' | 'failed' | 'cancelled';
+    progress: number;
+    stage: string;
+    title?: string | null;
+    privacy_status?: YouTubePrivacyStatus | string | null;
+    video_id?: string | null;
+    video_url?: string | null;
+    studio_url?: string | null;
+    error?: string | null;
+    started_at?: string | null;
+    completed_at?: string | null;
+}
+
+export interface AuthConfig {
+    google_client_id: string;
+    auth_enabled: boolean;
+    youtube_upload_enabled?: boolean;
+    youtube_auth_mode?: 'code' | 'token';
+}
+
 export interface RenderJob {
     id: string;
     type: 'full_match' | 'highlights';
@@ -37,6 +60,7 @@ export interface RenderJob {
     render_duration_seconds?: number | null;
     video_duration_seconds?: number | null;
     video_url?: string | null;
+    youtube_upload?: YouTubeUploadInfo | null;
 }
 
 export interface PlayerServeStat {
