@@ -211,6 +211,18 @@
     border-color: rgba(239, 68, 68, 0.3);
 }
 
+.ui-badge-info {
+    background: var(--accent-blue-glow);
+    color: var(--accent-blue-light);
+    border-color: rgba(59, 130, 246, 0.35);
+}
+
+.ui-badge-warning {
+    background: var(--accent-amber-glow);
+    color: var(--accent-amber-light);
+    border-color: rgba(245, 158, 11, 0.35);
+}
+
 .ui-badge-player1 {
     background: rgba(59, 130, 246, 0.15);
     color: #60a5fa;

@@ -1,11 +1,130 @@
 import os
+import struct
 import subprocess
 import json
 import logging
 import threading
+import urllib.error
+import urllib.request
 from typing import Dict, Any, Tuple, Optional, Callable
 
 logger = logging.getLogger(__name__)
+
+_MP4_TOP_LEVEL_BOXES = frozenset({
+    b"ftyp", b"styp", b"moov", b"mdat", b"free", b"skip", b"wide",
+    b"uuid", b"meta", b"pdin", b"moof", b"mfra", b"sidx", b"ssix",
+    b"prft", b"beam", b"jp2h", b"jP  ", b"pnot",
+})
+
+
+def _fetch_url_range(url: str, start: int, length: int, timeout: float = 10.0) -> Optional[bytes]:
+    """Fetches a bounded byte range from an HTTP/HTTPS URL without downloading the entire object."""
+    end = start + length - 1
+    req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status not in (200, 206, None):
+                return None
+            # Even if a server ignores Range and returns 200, cap our read to length bytes.
+            data = resp.read(length)
+            return data if data else None
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
+        logger.warning(f"Range request failed for MP4 faststart check ({start}-{end}): {exc}")
+        return None
+
+
+def _read_local_range(path: str, start: int, length: int) -> Optional[bytes]:
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            data = f.read(length)
+            return data if data else None
+    except OSError as exc:
+        logger.warning(f"Local read failed for MP4 faststart check ({path}): {exc}")
+        return None
+
+
+def is_mp4_faststart(source: str, max_bytes_to_scan: int = 1048576) -> Optional[bool]:
+    """
+    Parses top-level ISO BMFF / MP4 boxes (including 64-bit extended size=1 boxes)
+    for local files or HTTP/HTTPS URLs using small byte-range reads.
+
+    Returns:
+      True  - 'moov' box appears before 'mdat' (already faststart-optimized)
+      False - 'mdat' box appears before 'moov' (needs faststart optimization)
+      None  - error, non-MP4 source, or neither atom found within max_bytes_to_scan
+    """
+    if not source or max_bytes_to_scan <= 0:
+        return None
+
+    is_url = source.startswith(("http://", "https://"))
+    if not is_url and not os.path.exists(source):
+        return None
+
+    chunk_size = min(65536, max_bytes_to_scan)
+    offset = 0
+    buf = b""
+    buf_start = 0
+    bytes_fetched = 0
+    seen_known_box = False
+
+    def _ensure_bytes(pos: int, needed: int) -> Optional[bytes]:
+        nonlocal buf, buf_start, bytes_fetched
+        rel = pos - buf_start
+        if buf and rel >= 0 and (rel + needed) <= len(buf):
+            return buf[rel:rel + needed]
+
+        remaining_budget = max_bytes_to_scan - bytes_fetched
+        if remaining_budget < needed:
+            return None
+
+        fetch_len = min(max(chunk_size, needed), remaining_budget)
+        data = _fetch_url_range(source, pos, fetch_len) if is_url else _read_local_range(source, pos, fetch_len)
+        if not data:
+            return None
+        bytes_fetched += len(data)
+        buf = data
+        buf_start = pos
+        if len(data) < needed:
+            return None
+        return data[:needed]
+
+    for _ in range(256):
+        if offset >= max_bytes_to_scan:
+            return None
+
+        header = _ensure_bytes(offset, 8)
+        if header is None or len(header) < 8:
+            return None
+
+        box_size, box_type = struct.unpack(">I4s", header)
+        if not seen_known_box:
+            if box_type not in _MP4_TOP_LEVEL_BOXES:
+                return None
+            seen_known_box = True
+
+        if box_type == b"moov":
+            return True
+        if box_type == b"mdat":
+            return False
+
+        if box_size == 1:
+            ext_header = _ensure_bytes(offset, 16)
+            if ext_header is None or len(ext_header) < 16:
+                return None
+            _, _, box_size = struct.unpack(">I4sQ", ext_header)
+            if box_size < 16:
+                return None
+        elif box_size == 0:
+            # Extends to EOF without encountering moov or mdat
+            return None
+        elif box_size < 8:
+            return None
+
+        offset += box_size
+
+    return None
 
 
 def _get_preview_ffmpeg_threads() -> str:
@@ -118,17 +237,27 @@ def generate_frame_thumbnail(video_path: str, output_path: str, timestamp: float
         return False
 
 
-def optimize_video_for_faststart(video_path: str, output_path: Optional[str] = None) -> bool:
+def optimize_video_for_faststart(
+    video_path: str,
+    output_path: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> bool:
     """
     Runs FFmpeg with -movflags +faststart -c copy to relocate the moov atom header
     to the beginning of the file for instant HTML5 web streaming.
+    Supports cooperative cancellation via optional cancel_event.
     """
     if not os.path.exists(video_path):
         return False
 
-    from app.job_queue import run_throttled_subprocess
+    if cancel_event is not None and cancel_event.is_set():
+        logger.info(f"Faststart optimization cancelled before start for {video_path}")
+        return False
+
+    from app.job_queue import apply_process_nice, run_throttled_subprocess
 
     temp_output = output_path or f"{video_path}.faststart.mp4"
+    proc: Optional[subprocess.Popen] = None
     try:
         cmd = [
             "ffmpeg",
@@ -140,29 +269,82 @@ def optimize_video_for_faststart(video_path: str, output_path: Optional[str] = N
             "-color_trc", "bt709",
             "-colorspace", "bt709",
             "-movflags", "+faststart",
-            temp_output
         ]
-        result = run_throttled_subprocess(cmd, capture_output=True, text=True)
-        if result.returncode == 0 and os.path.exists(temp_output) and os.path.getsize(temp_output) > 0:
+        if temp_output.endswith(".part"):
+            cmd.extend(["-f", "mp4"])
+        cmd.append(temp_output)
+
+        if cancel_event is None:
+            result = run_throttled_subprocess(cmd, capture_output=True, text=True)
+            returncode = result.returncode
+            stderr_text = result.stderr
+        else:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            apply_process_nice(getattr(proc, "pid", None))
+            cancelled = False
+            while True:
+                if cancel_event.is_set():
+                    cancelled = True
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                    break
+                try:
+                    proc.wait(timeout=0.5)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+
+            stderr_text = ""
+            if proc.stderr is not None:
+                try:
+                    stderr_text = proc.stderr.read() or ""
+                except Exception:
+                    pass
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+
+            if cancelled or cancel_event.is_set():
+                if output_path is None:
+                    _cleanup_partial_output(temp_output)
+                logger.info(f"Faststart optimization cancelled for {video_path}")
+                return False
+            returncode = proc.returncode
+
+        if returncode == 0 and os.path.exists(temp_output) and os.path.getsize(temp_output) > 0:
             if output_path is None:
                 os.replace(temp_output, video_path)
             logger.info(f"Faststart optimization succeeded for {video_path}")
             return True
         else:
-            logger.warning(f"Faststart optimization failed for {video_path}: {result.stderr}")
-            if output_path is None and os.path.exists(temp_output):
-                try:
-                    os.remove(temp_output)
-                except OSError:
-                    pass
+            logger.warning(f"Faststart optimization failed for {video_path}: {stderr_text}")
+            if output_path is None:
+                _cleanup_partial_output(temp_output)
             return False
     except Exception as e:
         logger.error(f"FFmpeg faststart error for {video_path}: {e}")
-        if output_path is None and os.path.exists(temp_output):
+        if proc is not None and proc.poll() is None:
             try:
-                os.remove(temp_output)
-            except OSError:
-                pass
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if output_path is None:
+            _cleanup_partial_output(temp_output)
         return False
 
 
@@ -231,8 +413,10 @@ def generate_preview(
             "-c:a", "aac",
             "-b:a", "128k",
             "-movflags", "+faststart",
-            output_path
         ]
+        if output_path.endswith(".part"):
+            cmd.extend(["-f", "mp4"])
+        cmd.append(output_path)
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,

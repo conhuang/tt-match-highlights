@@ -22,6 +22,7 @@ import { FirstServerCard } from './FirstServerCard';
 const AUTOSAVE_DEBOUNCE_MS = 400;
 const VIDEO_RECOVERY_COOLDOWN_MS = 15000;
 const MAX_VIDEO_RECOVERY_ATTEMPTS = 2;
+const POST_PROCESSING_POLL_INTERVAL_MS = 5000;
 
 interface WorkspaceViewProps {
     currentMatch: Match;
@@ -200,7 +201,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
     // Polling for active render jobs progress — keyed strictly on match ID + boolean active flag
     const hasActiveRender = Boolean(
-        currentMatch.renders?.some(r => r.status === 'rendering' || r.status === 'pending')
+        currentMatch.renders?.some(r => r.status === 'rendering' || r.status === 'pending' || r.status === 'queued')
     );
 
     useEffect(() => {
@@ -221,6 +222,45 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
         return () => clearInterval(interval);
     }, [currentMatch.id, hasActiveRender, onMatchUpdated]);
+
+    // Poll match metadata (without refreshing S3 video URLs) while FastStart/previews are running
+    const isPostProcessing =
+        currentMatch.post_processing_status === 'queued' ||
+        currentMatch.post_processing_status === 'processing';
+
+    useEffect(() => {
+        if (!isPostProcessing) return;
+
+        const targetMatchId = currentMatch.id;
+        let cancelled = false;
+        const interval = setInterval(async () => {
+            try {
+                const refreshed = await fetchMatch(targetMatchId, { refreshUrls: false });
+                if (cancelled) return;
+                onMatchUpdated(prev => {
+                    if (prev.id !== targetMatchId) return prev;
+                    return {
+                        ...prev,
+                        post_processing_status: refreshed.post_processing_status ?? null,
+                        post_processing_stage: refreshed.post_processing_stage ?? null,
+                        preview_video_filename: refreshed.preview_video_filename ?? prev.preview_video_filename,
+                        preview_video_480p_filename: refreshed.preview_video_480p_filename ?? prev.preview_video_480p_filename,
+                        fps: refreshed.fps ?? prev.fps,
+                        duration: refreshed.duration ?? prev.duration,
+                        width: refreshed.width ?? prev.width,
+                        height: refreshed.height ?? prev.height
+                    };
+                }, targetMatchId);
+            } catch (err) {
+                console.error('Post-processing polling error:', err);
+            }
+        }, POST_PROCESSING_POLL_INTERVAL_MS);
+
+        return () => {
+            cancelled = true;
+            clearInterval(interval);
+        };
+    }, [currentMatch.id, isPostProcessing, onMatchUpdated]);
 
     // Debounced, sequenced autosave with in-flight flush tracking & per-match isolation
     const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');

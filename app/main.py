@@ -18,9 +18,33 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Table Tennis Highlights API")
 
+def _get_admin_emails() -> set:
+    """Parses ADMIN_EMAILS into a set of lowercased email addresses."""
+    raw = os.getenv("ADMIN_EMAILS", "")
+    if not raw.strip():
+        return set()
+    return {email.strip().strip('"').strip("'").lower() for email in raw.split(",") if email.strip()}
+
+
 # Initialize database repository and storage provider
 db = get_db_repository()
 storage = get_storage_provider()
+job_repo = None
+
+
+def is_durable_worker_enabled() -> bool:
+    """Returns True when long-running tasks are dispatched to the durable queue and worker process."""
+    return os.getenv("USE_DURABLE_WORKER", "true").strip().lower() not in ("false", "0", "no", "off")
+
+
+def _get_job_repo():
+    """Lazily initializes and caches the JobRepository so imports succeed without queue configuration."""
+    global job_repo
+    if job_repo is None:
+        from app.jobs import get_job_repository
+        job_repo = get_job_repository()
+    return job_repo
+
 
 @app.on_event("startup")
 def compile_typescript_locally():
@@ -44,11 +68,11 @@ def compile_typescript_locally():
         except Exception:
             pass
 
-@app.on_event("startup")
 def cleanup_interrupted_renders_on_startup():
     """
-    On server startup, scans for any render jobs that were left in 'rendering' or 'pending'
-    status when the previous container/process died or restarted, and marks them as interrupted.
+    On server startup (legacy in-process mode only), scans for any render jobs that were left in
+    'rendering' or 'pending' status when the previous container/process died or restarted, and marks
+    them as interrupted.
     """
     try:
         matches = db.list_matches()
@@ -67,6 +91,14 @@ def cleanup_interrupted_renders_on_startup():
     except Exception as e:
         import logging
         logging.getLogger(__name__).warning(f"Startup render cleanup encountered an error: {e}")
+
+
+@app.on_event("startup")
+def run_legacy_startup_render_cleanup():
+    """Runs in-process interrupted render cleanup only when durable worker mode is disabled."""
+    if not is_durable_worker_enabled():
+        cleanup_interrupted_renders_on_startup()
+
 
 def cleanup_stale_preview_temp_files(temp_dir: Optional[str] = None) -> int:
     """Removes stale *_720p.mp4 and *_480p.mp4 preview temp files left behind by a previous crash."""
@@ -90,7 +122,9 @@ def cleanup_stale_preview_temp_files(temp_dir: Optional[str] = None) -> int:
 
 @app.on_event("startup")
 def cleanup_stale_previews_on_startup():
-    """On server startup, cleans up any stale temporary preview MP4 files from the temp directory."""
+    """On server startup, cleans up stale temporary preview MP4 files only in legacy in-process mode."""
+    if is_durable_worker_enabled():
+        return
     removed = cleanup_stale_preview_temp_files()
     if removed:
         logger.info(f"Startup cleanup removed {removed} stale preview temp file(s).")
@@ -143,10 +177,72 @@ def get_version():
 @app.get("/api/health")
 def get_health():
     """Unauthenticated readiness endpoint for blue-green deploy checks."""
+    durable = is_durable_worker_enabled()
+    mode = "durable" if durable else "in_process"
+    worker_info = {"mode": mode}
+    try:
+        if durable:
+            stats = _get_job_repo().get_queue_stats()
+            worker_info["queued_jobs"] = int(stats.get("queued_jobs", 0))
+            worker_info["active_jobs"] = int(stats.get("active_jobs", 0))
+        else:
+            from app.render_adapter import has_active_renders
+            with _preview_lock:
+                queued_previews = len(_preview_queue)
+                active_preview = 1 if _preview_active_match_id else 0
+            worker_info["queued_jobs"] = queued_previews
+            worker_info["active_jobs"] = active_preview + (1 if has_active_renders() else 0)
+    except Exception as e:
+        logger.warning(f"Health check failed to retrieve worker stats: {e}")
+        worker_info["status"] = "unavailable"
+
     return {
         "status": "ok",
         "version": os.getenv("APP_VERSION", "1.0.0"),
         "commit": os.getenv("GIT_COMMIT_SHA", "development"),
+        "worker": worker_info,
+    }
+
+
+@app.get("/api/admin/worker-status")
+def get_worker_status(current_user: dict = Depends(get_current_user)):
+    """Returns detailed worker queue statistics for authorized administrators."""
+    if current_user.get("authenticated") is not False:
+        admin_emails = _get_admin_emails()
+        user_email = (current_user.get("email") or "").strip().lower()
+        if not admin_emails or user_email not in admin_emails:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access Denied: Administrator privileges are required."
+            )
+
+    durable = is_durable_worker_enabled()
+    mode = "durable" if durable else "in_process"
+    if durable:
+        try:
+            stats = dict(_get_job_repo().get_queue_stats())
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Worker queue unavailable: {str(e)}"
+            )
+        stats["mode"] = mode
+        return stats
+
+    from app.render_adapter import ACTIVE_RENDER_JOBS, _render_state_lock
+    with _render_state_lock:
+        active_render_ids = list(ACTIVE_RENDER_JOBS)
+    with _preview_lock:
+        queued_previews = len(_preview_queue)
+        active_preview = _preview_active_match_id
+    active_items = [{"type": "render", "render_id": rid} for rid in active_render_ids]
+    if active_preview:
+        active_items.append({"type": "preview", "match_id": active_preview})
+    return {
+        "mode": mode,
+        "queued_jobs": queued_previews,
+        "active_jobs": len(active_items),
+        "active": active_items,
     }
 
 @app.get("/api/auth/verify")
@@ -367,21 +463,44 @@ def create_render_job(match_id: str, render_create: RenderCreate, background_tas
     default_label = "Highlights Reel" if r_options.highlights_only else "Full Scored Match"
     render_label = render_create.label or default_label
 
+    durable = is_durable_worker_enabled()
     new_job = RenderJob(
         type=render_type,
         label=render_label,
         options=r_options,
-        status="rendering",
+        status="queued" if durable else "rendering",
         progress=0,
-        stage="Queued in background",
+        stage="Queued for worker" if durable else "Queued in background",
         created_at=datetime.utcnow().isoformat() + "Z"
     )
 
     match.renders.append(new_job)
     db.update_match_fields(match_id, {"renders": [r.model_dump() for r in match.renders]})
 
-    # Trigger background execution
-    background_tasks.add_task(execute_render_job, match_id, new_job.id, db, storage)
+    if durable:
+        try:
+            _get_job_repo().enqueue_job(
+                job_type="render",
+                match_id=match_id,
+                priority=1,
+                render_id=new_job.id,
+                dedup_key=f"render:{new_job.id}",
+                payload={"match_id": match_id, "render_id": new_job.id},
+            )
+        except Exception as e:
+            logger.error(f"Failed to enqueue durable render job {new_job.id} for match {match_id}: {e}")
+            new_job.status = "failed"
+            new_job.stage = "Queue Error"
+            new_job.error = f"Failed to enqueue render job: {str(e)}"
+            new_job.completed_at = datetime.utcnow().isoformat() + "Z"
+            db.update_match_fields(match_id, {"renders": [r.model_dump() for r in match.renders]})
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to enqueue render job: {str(e)}"
+            )
+    else:
+        # Legacy in-process background execution
+        background_tasks.add_task(execute_render_job, match_id, new_job.id, db, storage)
 
     job_dict = new_job.model_dump()
     return job_dict
@@ -444,6 +563,12 @@ def delete_render_job(match_id: str, render_id: str, current_user: dict = Depend
     if not target_job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"RenderJob {render_id} not found.")
 
+    if is_durable_worker_enabled():
+        try:
+            _get_job_repo().request_cancel(match_id=match_id, render_id=render_id)
+        except Exception as e:
+            logger.warning(f"Failed to cancel background job before deleting render {render_id} for match {match_id}: {e}")
+
     if target_job.filename:
         storage.delete_file(f"renders/{target_job.filename}")
 
@@ -453,7 +578,7 @@ def delete_render_job(match_id: str, render_id: str, current_user: dict = Depend
 
 @app.post("/api/matches/{match_id}/renders/{render_id}/cancel")
 def cancel_render_job_endpoint(match_id: str, render_id: str, current_user: dict = Depends(get_current_user)):
-    """Cancels an active render job mid-render and terminates running processes."""
+    """Cancels an active or queued render job and coordinates cross-process worker termination."""
     record = db.get_match(match_id)
     if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Match with ID {match_id} not found.")
@@ -461,8 +586,50 @@ def cancel_render_job_endpoint(match_id: str, render_id: str, current_user: dict
     match = Match.model_validate(record)
     _verify_match_owner(match, current_user)
 
-    from app.render_adapter import cancel_render_job
-    cancel_render_job(match_id, render_id, db)
+    from app.render_adapter import ACTIVE_RENDER_JOBS, RUNNING_PROCESSES, cancel_render_job
+
+    if not is_durable_worker_enabled():
+        cancel_render_job(match_id, render_id, db)
+        return {"status": "cancelling", "message": f"RenderJob {render_id} cancelled."}
+
+    target_job = next((r for r in match.renders if r.id == render_id), None)
+    if not target_job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"RenderJob {render_id} not found.")
+
+    repo = _get_job_repo()
+    repo.request_cancel(match_id=match_id, render_id=render_id)
+
+    running_jobs = [
+        j for j in repo.list_jobs(status="running", match_id=match_id, job_type="render")
+        if j.get("render_id") == render_id
+    ]
+
+    in_process_active = (render_id in ACTIVE_RENDER_JOBS) or (render_id in RUNNING_PROCESSES)
+    if in_process_active:
+        cancel_render_job(match_id, render_id, db)
+        return {"status": "cancelling", "message": f"RenderJob {render_id} cancelled."}
+
+    fresh_record = db.get_match(match_id) or record
+    fresh_renders = list(fresh_record.get("renders") or [])
+    now_iso = datetime.utcnow().isoformat() + "Z"
+    updated = False
+    for r in fresh_renders:
+        if isinstance(r, dict) and r.get("id") == render_id:
+            if r.get("status") not in ("completed", "failed"):
+                if running_jobs:
+                    r["stage"] = "Cancelling..."
+                else:
+                    r["status"] = "failed"
+                    r["stage"] = "Cancelled"
+                    r["progress"] = 0
+                    r["error"] = "Render job cancelled by user."
+                    r["completed_at"] = now_iso
+                updated = True
+            break
+
+    if updated:
+        db.update_match_fields(match_id, {"renders": fresh_renders})
+
     return {"status": "cancelling", "message": f"RenderJob {render_id} cancelled."}
 
 def _apply_match_update(
@@ -944,6 +1111,30 @@ def process_post_upload_tasks(match_id: str, remote_path: str, local_file_path: 
                     except OSError as cleanup_err:
                         logger.warning(f"Failed to remove temporary S3 file {temp_path}: {cleanup_err}")
 
+def _enqueue_post_upload_if_durable(match_id: str, remote_path: str, local_file_path: str) -> None:
+    """Enqueues a durable post_upload job, recording failure state on the match if enqueueing fails."""
+    try:
+        _get_job_repo().enqueue_job(
+            job_type="post_upload",
+            match_id=match_id,
+            priority=2,
+            dedup_key=f"post_upload:{match_id}",
+            payload={
+                "remote_path": remote_path,
+                "local_file_path": local_file_path,
+            },
+        )
+    except Exception as e:
+        logger.error(f"Failed to enqueue durable post_upload job for match {match_id}: {e}")
+        try:
+            db.update_match_fields(match_id, {
+                "post_processing_status": "failed",
+                "post_processing_stage": "Failed to queue optimization",
+            })
+        except Exception as db_err:
+            logger.warning(f"Failed to update post_processing_status after enqueue error for {match_id}: {db_err}")
+
+
 @app.post("/api/matches/{match_id}/upload/complete")
 def complete_multipart(match_id: str, complete_data: MultipartComplete, background_tasks: BackgroundTasks, current_user: dict = Depends(get_current_user)):
     """Completes the multipart upload by assembling the chunks and queuing post-processing tasks."""
@@ -983,16 +1174,23 @@ def complete_multipart(match_id: str, complete_data: MultipartComplete, backgrou
             detail=f"Failed to finalize video upload: {str(e)}"
         )
 
-    # Update match database metadata immediately using targeted partial update
-    db.update_match_fields(match_id, {
+    durable = is_durable_worker_enabled()
+    fields_to_update = {
         "video_filename": unique_storage_name,
         "original_filename": orig_filename,
-    })
+    }
+    if durable:
+        fields_to_update["post_processing_status"] = "queued"
+        fields_to_update["post_processing_stage"] = "Queued for optimization"
+    db.update_match_fields(match_id, fields_to_update)
 
-    # Schedule FastStart optimization and metadata extraction in background
+    # Schedule FastStart optimization and metadata extraction
     local_base = getattr(storage, "base_dir", "storage")
     local_file_path = os.path.join(local_base, remote_path)
-    background_tasks.add_task(process_post_upload_tasks, match_id, remote_path, local_file_path)
+    if durable:
+        _enqueue_post_upload_if_durable(match_id, remote_path, local_file_path)
+    else:
+        background_tasks.add_task(process_post_upload_tasks, match_id, remote_path, local_file_path)
 
     return {
         "id": match_id,
@@ -1071,6 +1269,24 @@ def stream_match_video(match_id: str, request: Request):
     else:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to stream video content.")
 
+
+def _schedule_match_previews(match_id: str, background_tasks: BackgroundTasks) -> None:
+    """Enqueues durable preview generation when enabled, otherwise schedules legacy in-process generation."""
+    if is_durable_worker_enabled():
+        try:
+            _get_job_repo().enqueue_job(
+                job_type="preview",
+                match_id=match_id,
+                priority=3,
+                dedup_key=f"preview:{match_id}",
+                payload={"match_id": match_id},
+            )
+        except Exception as e:
+            logger.warning(f"Failed to enqueue durable preview job for match {match_id}: {e}")
+    else:
+        background_tasks.add_task(enqueue_match_previews, match_id)
+
+
 @app.api_route("/api/matches/{match_id}/preview", methods=["GET", "HEAD"])
 def stream_match_preview(match_id: str, request: Request, background_tasks: BackgroundTasks, res: Optional[str] = Query(None)):
     """Serves the 480p or 720p scaled-down preview video or falls back to the original video stream."""
@@ -1090,13 +1306,13 @@ def stream_match_preview(match_id: str, request: Request, background_tasks: Back
     if res == "480p":
         target_filename = preview_480 or preview_720
         if not preview_480:
-            background_tasks.add_task(enqueue_match_previews, match_id)
+            _schedule_match_previews(match_id, background_tasks)
             queued_preview = True
     else:  # 720p or default
         target_filename = preview_720 or preview_480
         height = record.get("height")
         if res in (None, "720p") and not preview_720 and ((height or 0) > 720 or not height):
-            background_tasks.add_task(enqueue_match_previews, match_id)
+            _schedule_match_previews(match_id, background_tasks)
             queued_preview = True
 
     if target_filename:
@@ -1131,7 +1347,7 @@ def stream_match_preview(match_id: str, request: Request, background_tasks: Back
 
     # Fall back to standard match video stream and auto-trigger preview generation in background
     if not queued_preview:
-        background_tasks.add_task(enqueue_match_previews, match_id)
+        _schedule_match_previews(match_id, background_tasks)
     return stream_match_video(match_id, request)
 
 @app.get("/api/matches/{match_id}/thumbnail")
@@ -1218,6 +1434,12 @@ def delete_match(match_id: str, current_user: dict = Depends(get_current_user)):
         )
     match = Match.model_validate(record)
     _verify_match_owner(match, current_user)
+
+    if is_durable_worker_enabled():
+        try:
+            _get_job_repo().request_cancel(match_id=match_id)
+        except Exception as e:
+            logger.warning(f"Failed to cancel background jobs before deleting match {match_id}: {e}")
     
     # Delete associated files from storage (deduplicated)
     keys_to_delete = []

@@ -296,9 +296,18 @@ class TestJobQueueAndS3RenderOptimization(unittest.TestCase):
             returncode=0,
             stdout='{"streams": [{"r_frame_rate": "30/1", "width": 1280, "height": 720}]}',
         )
-        mock_proc = MagicMock()
-        mock_proc.wait.return_value = 0
-        mock_popen.return_value = mock_proc
+        def fake_popen(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "ffmpeg":
+                out_path = cmd[-1]
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with open(out_path, "wb") as f:
+                    f.write(b"fake mp4 segment")
+            proc = MagicMock()
+            proc.pid = 12345
+            proc.wait.return_value = 0
+            return proc
+
+        mock_popen.side_effect = fake_popen
 
         match_id = "high_rally_s3_match"
         render_id = "high_rally_render_1"

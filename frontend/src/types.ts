@@ -28,7 +28,7 @@ export interface RenderJob {
     label: string;
     filename?: string | null;
     options: RenderOptions;
-    status: 'pending' | 'rendering' | 'completed' | 'failed';
+    status: 'queued' | 'pending' | 'rendering' | 'completed' | 'failed';
     progress: number;
     stage: string;
     error?: string | null;
@@ -92,6 +92,8 @@ export interface Match {
     rendered_video_filename?: string | null;
     preview_video_filename?: string | null;
     preview_video_480p_filename?: string | null;
+    post_processing_status?: 'queued' | 'processing' | 'completed' | 'failed' | null;
+    post_processing_stage?: string | null;
     video_url?: string | null;
     preview_video_url?: string | null;
     preview_resolutions?: {

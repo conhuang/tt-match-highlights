@@ -10,7 +10,12 @@ IMAGE_TAG="${IMAGE_TAG:-latest}"
 GIT_SHA="${GIT_COMMIT_SHA:-${GITHUB_SHA:-$IMAGE_TAG}}"
 S3_BUCKET_NAME="${S3_BUCKET_NAME:-tt-video-editor-storage}"
 DYNAMODB_TABLE_NAME="${DYNAMODB_TABLE_NAME:-tt_video_editor_matches}"
+DYNAMODB_JOBS_TABLE_NAME="${DYNAMODB_JOBS_TABLE_NAME:-tt_video_editor_jobs}"
+USE_DURABLE_WORKER="${USE_DURABLE_WORKER:-true}"
+HOST_WORK_DIR="${HOST_WORK_DIR:-/var/lib/tt_editor/work}"
+SKIP_WORKER_RESTART="${SKIP_WORKER_RESTART:-false}"
 ALLOWED_BETA_EMAILS="${ALLOWED_BETA_EMAILS:-}"
+ADMIN_EMAILS="${ADMIN_EMAILS:-}"
 GOOGLE_CLIENT_ID="${GOOGLE_CLIENT_ID:-}"
 DRY_RUN="${DRY_RUN:-false}"
 
@@ -33,7 +38,12 @@ assert_no_newline "IMAGE_TAG" "$IMAGE_TAG"
 assert_no_newline "GIT_SHA" "$GIT_SHA"
 assert_no_newline "S3_BUCKET_NAME" "$S3_BUCKET_NAME"
 assert_no_newline "DYNAMODB_TABLE_NAME" "$DYNAMODB_TABLE_NAME"
+assert_no_newline "DYNAMODB_JOBS_TABLE_NAME" "$DYNAMODB_JOBS_TABLE_NAME"
+assert_no_newline "USE_DURABLE_WORKER" "$USE_DURABLE_WORKER"
+assert_no_newline "HOST_WORK_DIR" "$HOST_WORK_DIR"
+assert_no_newline "SKIP_WORKER_RESTART" "$SKIP_WORKER_RESTART"
 assert_no_newline "ALLOWED_BETA_EMAILS" "$ALLOWED_BETA_EMAILS"
+assert_no_newline "ADMIN_EMAILS" "$ADMIN_EMAILS"
 assert_no_newline "GOOGLE_CLIENT_ID" "$GOOGLE_CLIENT_ID"
 
 build_remote_script() {
@@ -47,7 +57,12 @@ build_remote_script() {
     printf 'GIT_SHA=%q\n' "$GIT_SHA"
     printf 'S3_BUCKET_NAME=%q\n' "$S3_BUCKET_NAME"
     printf 'DYNAMODB_TABLE_NAME=%q\n' "$DYNAMODB_TABLE_NAME"
+    printf 'DYNAMODB_JOBS_TABLE_NAME=%q\n' "$DYNAMODB_JOBS_TABLE_NAME"
+    printf 'USE_DURABLE_WORKER=%q\n' "$USE_DURABLE_WORKER"
+    printf 'HOST_WORK_DIR=%q\n' "$HOST_WORK_DIR"
+    printf 'SKIP_WORKER_RESTART=%q\n' "$SKIP_WORKER_RESTART"
     printf 'ALLOWED_BETA_EMAILS=%q\n' "$ALLOWED_BETA_EMAILS"
+    printf 'ADMIN_EMAILS=%q\n' "$ADMIN_EMAILS"
     printf 'GOOGLE_CLIENT_ID=%q\n' "$GOOGLE_CLIENT_ID"
     cat <<'EOF'
 
@@ -71,17 +86,25 @@ chmod 600 "$ENV_FILE"
   printf 'DB_TYPE=dynamodb\n'
   printf 'DATABASE_TYPE=dynamodb\n'
   printf 'DYNAMODB_TABLE_NAME=%s\n' "$DYNAMODB_TABLE_NAME"
+  printf 'DYNAMODB_JOBS_TABLE_NAME=%s\n' "$DYNAMODB_JOBS_TABLE_NAME"
+  printf 'USE_DURABLE_WORKER=%s\n' "$USE_DURABLE_WORKER"
+  printf 'WORK_DIR=/app/work\n'
   printf 'ALLOWED_BETA_EMAILS=%s\n' "$ALLOWED_BETA_EMAILS"
+  printf 'ADMIN_EMAILS=%s\n' "$ADMIN_EMAILS"
   printf 'GOOGLE_CLIENT_ID=%s\n' "$GOOGLE_CLIENT_ID"
   printf 'AWS_REGION=%s\n' "$AWS_REGION"
   printf 'GIT_COMMIT_SHA=%s\n' "$GIT_SHA"
 } > "$ENV_FILE"
 
-echo "[1/8] Logging in to ECR and pulling $IMAGE..."
+echo "[1/11] Logging in to ECR and pulling $IMAGE..."
 aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$ECR_REGISTRY"
 docker pull "$IMAGE"
 
-echo "[2/8] Detecting active API slot..."
+echo "[2/11] Ensuring host work directory exists: $HOST_WORK_DIR"
+mkdir -p "$HOST_WORK_DIR"
+chmod 755 "$HOST_WORK_DIR"
+
+echo "[3/11] Detecting active API slot..."
 BLUE_RUNNING="$(docker inspect -f '{{.State.Running}}' tt_api_blue 2>/dev/null || echo "false")"
 GREEN_RUNNING="$(docker inspect -f '{{.State.Running}}' tt_api_green 2>/dev/null || echo "false")"
 if [ "$BLUE_RUNNING" = "true" ] && [ "$GREEN_RUNNING" != "true" ]; then
@@ -109,10 +132,10 @@ else
 fi
 echo "Selected candidate=$CANDIDATE (port $NEW_PORT), previous=${OLD_API:-none}"
 
-echo "[3/8] Cleaning up any stale candidate container: $CANDIDATE"
+echo "[4/11] Cleaning up any stale candidate container: $CANDIDATE"
 docker rm -f "$CANDIDATE" 2>/dev/null || true
 
-echo "[4/8] Starting candidate API container $CANDIDATE on 127.0.0.1:${NEW_PORT}:80..."
+echo "[5/11] Starting candidate API container $CANDIDATE on 127.0.0.1:${NEW_PORT}:80..."
 docker run -d \
   --name "$CANDIDATE" \
   --restart always \
@@ -120,7 +143,7 @@ docker run -d \
   --env-file "$ENV_FILE" \
   "$IMAGE" >/dev/null
 
-echo "[5/8] Waiting for health check at http://127.0.0.1:${NEW_PORT}/api/health..."
+echo "[6/11] Waiting for health check at http://127.0.0.1:${NEW_PORT}/api/health..."
 HEALTH_OK="false"
 HEALTH_JSON=""
 for attempt in $(seq 1 30); do
@@ -140,7 +163,32 @@ if [ "$HEALTH_OK" != "true" ]; then
   exit 1
 fi
 
-echo "[6/8] Updating Nginx upstream config atomically, validating, and reloading..."
+if [ "$USE_DURABLE_WORKER" = "true" ]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: python3 is required to validate worker.status in /api/health when USE_DURABLE_WORKER=true." >&2
+    docker rm -f "$CANDIDATE" 2>/dev/null || true
+    exit 1
+  fi
+  if ! python3 -c '
+import json, sys
+data = json.loads(sys.argv[1])
+worker = data.get("worker")
+if not isinstance(worker, dict):
+    print("ERROR: /api/health response missing worker object: %r" % (worker,), file=sys.stderr)
+    sys.exit(1)
+if worker.get("status") == "unavailable":
+    print("ERROR: /api/health reports worker.status=unavailable (jobs queue unreachable).", file=sys.stderr)
+    sys.exit(1)
+' "$HEALTH_JSON"; then
+    echo "ERROR: Candidate $CANDIDATE failed durable jobs queue check before Nginx cutover! Recent logs:" >&2
+    docker logs --tail 50 "$CANDIDATE" >&2 || true
+    docker rm -f "$CANDIDATE" 2>/dev/null || true
+    exit 1
+  fi
+  echo "Durable jobs queue check passed (worker.status != unavailable)."
+fi
+
+echo "[7/11] Updating Nginx upstream config atomically, validating, and reloading..."
 UPSTREAM_HAD_PREV="false"
 if [ -f "$UPSTREAM_CONF" ]; then
   UPSTREAM_HAD_PREV="true"
@@ -245,7 +293,7 @@ if [ -n "$UPSTREAM_BAK" ]; then
   UPSTREAM_BAK=""
 fi
 
-echo "[7/8] Stopping previous API container(s)..."
+echo "[8/11] Stopping previous API container(s)..."
 if [ -n "$OLD_API" ] && docker ps -a --format '{{.Names}}' | grep -qx "$OLD_API"; then
   docker stop -t 30 "$OLD_API" || true
   docker rm "$OLD_API" || true
@@ -256,7 +304,62 @@ if docker ps -a --format '{{.Names}}' | grep -qx "tt_app"; then
   docker rm tt_app || true
 fi
 
-echo "[8/8] Pruning dangling Docker images..."
+echo "[9/11] Logging active worker job counts from /api/health..."
+if command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+    w = data.get("worker") or {}
+    mode = w.get("mode", "unknown")
+    queued = w.get("queued_jobs", "unknown")
+    active = w.get("active_jobs", "unknown")
+    print("Health summary: status=%s version=%s commit=%s" % (data.get("status"), data.get("version"), data.get("commit")))
+    print("Worker status: mode=%s queued_jobs=%s active_jobs=%s" % (mode, queued, active))
+except Exception as exc:
+    print("Note: could not parse /api/health JSON: %s" % exc)
+' "$HEALTH_JSON"
+else
+  echo "Health response: $HEALTH_JSON"
+fi
+
+echo "[10/11] Deploying durable worker container tt_worker..."
+WORKER_RUNNING="$(docker inspect -f '{{.State.Running}}' tt_worker 2>/dev/null || echo "false")"
+if [ "$USE_DURABLE_WORKER" != "true" ]; then
+  echo "USE_DURABLE_WORKER=$USE_DURABLE_WORKER; stopping and removing any running tt_worker."
+  if docker ps -a --format '{{.Names}}' | grep -qx "tt_worker"; then
+    docker stop -t 60 tt_worker || true
+    docker rm tt_worker || true
+  fi
+elif [ "$SKIP_WORKER_RESTART" = "true" ] && [ "$WORKER_RUNNING" = "true" ]; then
+  echo "SKIP_WORKER_RESTART=true and tt_worker is already running; skipping worker restart."
+else
+  if [ "$SKIP_WORKER_RESTART" = "true" ]; then
+    echo "SKIP_WORKER_RESTART=true set, but tt_worker is not running; starting tt_worker..."
+  fi
+  if docker ps -a --format '{{.Names}}' | grep -qx "tt_worker"; then
+    echo "Stopping existing tt_worker (60s grace period for SIGTERM checkpointing)..."
+    docker stop -t 60 tt_worker || true
+    docker rm tt_worker || true
+  fi
+  docker run -d \
+    --name tt_worker \
+    --restart always \
+    -v "${HOST_WORK_DIR}:/app/work" \
+    --env-file "$ENV_FILE" \
+    "$IMAGE" \
+    python -m app.worker >/dev/null
+  sleep 3
+  NEW_WORKER_RUNNING="$(docker inspect -f '{{.State.Running}}' tt_worker 2>/dev/null || echo "false")"
+  if [ "$NEW_WORKER_RUNNING" != "true" ]; then
+    echo "ERROR: tt_worker is not running 3s after startup! Recent logs:" >&2
+    docker logs --tail 50 tt_worker >&2 || true
+    exit 1
+  fi
+  echo "tt_worker is running."
+fi
+
+echo "[11/11] Pruning dangling Docker images..."
 docker image prune -f
 echo "Deployment complete: active_api=$CANDIDATE (127.0.0.1:${NEW_PORT}), image=$IMAGE"
 EOF
@@ -272,7 +375,11 @@ if [ "$DRY_RUN" = "true" ] || [ "$DRY_RUN" = "1" ]; then
 fi
 
 echo "Starting remote deployment to EC2 instance: $EC2_INSTANCE_ID ($AWS_REGION)..."
-echo "  Image: $IMAGE"
+echo "  Image:               $IMAGE"
+echo "  Jobs Table:          $DYNAMODB_JOBS_TABLE_NAME"
+echo "  Use Durable Worker:  $USE_DURABLE_WORKER"
+echo "  Host Work Dir:       $HOST_WORK_DIR"
+echo "  Skip Worker Restart: $SKIP_WORKER_RESTART"
 
 REMOTE_B64="$(printf '%s' "$REMOTE_SCRIPT" | base64 | tr -d '\n')"
 REMOTE_CMD="printf '%s' '${REMOTE_B64}' | base64 -d | bash"

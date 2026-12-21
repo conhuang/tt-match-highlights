@@ -1,6 +1,7 @@
 import React from 'react';
 import { Match } from '../types';
-import { Trash2, Video, Calendar, Trophy, Film } from 'lucide-react';
+import { Trash2, Video, Calendar, Trophy, Film, RefreshCw, AlertCircle } from 'lucide-react';
+import { Badge } from './ui';
 
 interface MatchesListProps {
     matches: Match[];
@@ -18,6 +19,10 @@ export const MatchesList: React.FC<MatchesListProps> = ({ matches, onSelectMatch
             {matches.map((match) => {
                 const isReady = Boolean(match.video_filename);
                 const completedRenders = match.renders?.filter(r => r.status === 'completed').length || 0;
+                const isPostProcessing =
+                    match.post_processing_status === 'queued' ||
+                    match.post_processing_status === 'processing';
+                const isPostProcessingFailed = match.post_processing_status === 'failed';
                 const dateStr = new Date(match.created_at).toLocaleDateString(undefined, {
                     month: 'short',
                     day: 'numeric',
@@ -44,6 +49,26 @@ export const MatchesList: React.FC<MatchesListProps> = ({ matches, onSelectMatch
                         </div>
 
                         <div className="match-meta">
+                            {isPostProcessing && (
+                                <Badge
+                                    variant="info"
+                                    icon={<RefreshCw size={12} className="spin-icon" />}
+                                    className="match-post-processing-badge"
+                                    title={match.post_processing_stage || 'Optimizing video'}
+                                >
+                                    {match.post_processing_stage || 'Optimizing'}
+                                </Badge>
+                            )}
+                            {isPostProcessingFailed && (
+                                <Badge
+                                    variant="warning"
+                                    icon={<AlertCircle size={12} />}
+                                    className="match-post-processing-badge"
+                                    title={match.post_processing_stage || 'Post-processing encountered an issue'}
+                                >
+                                    Processing Issue
+                                </Badge>
+                            )}
                             {completedRenders > 0 && (
                                 <span className="match-status status-rendered">
                                     <Film size={12} /> {completedRenders} Render{completedRenders > 1 ? 's' : ''}

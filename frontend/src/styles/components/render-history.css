@@ -314,6 +314,11 @@
     border: 1px solid rgba(59, 130, 246, 0.3);
 }
 
+.render-status-badge {
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+
 .spin-icon {
     animation: spin 1.2s linear infinite;
 }
@@ -321,6 +326,8 @@
 .render-metrics-group {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     gap: 0.35rem;
 }
 

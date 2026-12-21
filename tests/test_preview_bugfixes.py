@@ -598,7 +598,7 @@ class TestPreviewPipelineAndEndpoints(unittest.TestCase):
             ).model_dump()
         )
 
-        with patch.dict(os.environ, {"STORAGE_TYPE": "local"}):
+        with patch.dict(os.environ, {"STORAGE_TYPE": "local", "USE_DURABLE_WORKER": "false"}):
             resp = self.client.get(f"/api/matches/{match_id}/preview?res=480p")
 
         self.assertEqual(resp.status_code, 200)
@@ -630,7 +630,7 @@ class TestPreviewPipelineAndEndpoints(unittest.TestCase):
                 ).model_dump()
             )
 
-            with patch.dict(os.environ, {"STORAGE_TYPE": "local"}):
+            with patch.dict(os.environ, {"STORAGE_TYPE": "local", "USE_DURABLE_WORKER": "false"}):
                 resp_720 = self.client.get(f"/api/matches/{match_id}/preview?res=720p")
                 resp_default = self.client.get(f"/api/matches/{match_id}/preview")
 
@@ -659,7 +659,7 @@ class TestPreviewPipelineAndEndpoints(unittest.TestCase):
             ).model_dump()
         )
 
-        with patch.dict(os.environ, {"STORAGE_TYPE": "local"}):
+        with patch.dict(os.environ, {"STORAGE_TYPE": "local", "USE_DURABLE_WORKER": "false"}):
             resp = self.client.get(f"/api/matches/{match_id}/preview?res=480p")
 
         self.assertEqual(resp.status_code, 200)
