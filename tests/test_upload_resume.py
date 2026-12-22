@@ -157,9 +157,17 @@ class TestUploadResume(unittest.TestCase):
             }
         )
 
+    @patch("app.main.db")
     @patch("app.main.storage")
-    def test_list_parts_endpoint_success(self, mock_storage):
+    def test_list_parts_endpoint_success(self, mock_storage, mock_db):
         """Verify list_parts FastAPI endpoint returns parts list on success."""
+        mock_db.get_match.return_value = {
+            "id": "test_match_id",
+            "name": "Test Match",
+            "player1": "P1",
+            "player2": "P2",
+            "owner_username": "admin",
+        }
         mock_storage.list_parts.return_value = [
             {"PartNumber": 1, "ETag": "etag-1"}
         ]
@@ -168,7 +176,8 @@ class TestUploadResume(unittest.TestCase):
         response = list_parts_endpoint(
             match_id="test_match_id",
             upload_id="mock_upload_id",
-            original_filename="match_video.mp4"
+            original_filename="match_video.mp4",
+            current_user={"email": "admin", "authenticated": True},
         )
 
         self.assertEqual(response, {"parts": [{"PartNumber": 1, "ETag": "etag-1"}]})
@@ -177,16 +186,25 @@ class TestUploadResume(unittest.TestCase):
             upload_id="mock_upload_id"
         )
 
+    @patch("app.main.db")
     @patch("app.main.storage")
-    def test_list_parts_endpoint_error_propagation(self, mock_storage):
+    def test_list_parts_endpoint_error_propagation(self, mock_storage, mock_db):
         """Verify list_parts endpoint captures and bubbles up storage provider errors."""
+        mock_db.get_match.return_value = {
+            "id": "test_match_id",
+            "name": "Test Match",
+            "player1": "P1",
+            "player2": "P2",
+            "owner_username": "admin",
+        }
         mock_storage.list_parts.side_effect = Exception("AWS S3 AccessDenied or ConnectionError")
 
         with self.assertRaises(HTTPException) as context:
             list_parts_endpoint(
                 match_id="test_match_id",
                 upload_id="mock_upload_id",
-                original_filename="match_video.mp4"
+                original_filename="match_video.mp4",
+                current_user={"email": "admin", "authenticated": True},
             )
 
         # Check HTTP exception details

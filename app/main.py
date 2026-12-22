@@ -1,4 +1,5 @@
 import os
+import json
 import logging
 import tempfile
 import threading
@@ -17,6 +18,20 @@ from app.storage import get_storage_provider
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Table Tennis Highlights API")
+
+ALLOWED_VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".avi")
+
+
+def _validate_video_extension(filename: str) -> str:
+    """Normalizes and validates a video filename extension against the allowed formats."""
+    ext = os.path.splitext(filename)[1].lower() or ".mp4"
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported video format. Please upload MP4, MOV, MKV, or AVI."
+        )
+    return ext
+
 
 # Initialize database repository and storage provider
 db = get_db_repository()
@@ -129,7 +144,7 @@ def serve_spa_frontend(match_id: Optional[str] = None):
             html = f.read()
         google_client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip().strip('"').strip("'")
         if google_client_id:
-            script_tag = f"<script>window.GOOGLE_CLIENT_ID = '{google_client_id}';</script>"
+            script_tag = f"<script>window.GOOGLE_CLIENT_ID = {json.dumps(google_client_id)};</script>"
             html = html.replace("<head>", f"<head>{script_tag}")
         return HTMLResponse(content=html)
     return {"message": "Hello World from FastAPI Backend!"}
@@ -755,12 +770,7 @@ def initialize_multipart(match_id: str, init_data: MultipartInit, current_user: 
     match = Match.model_validate(record)
     _verify_match_owner(match, current_user)
         
-    ext = os.path.splitext(init_data.filename)[1].lower() or ".mp4"
-    if ext not in [".mp4", ".mov", ".mkv", ".avi"]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unsupported video format. Please upload MP4, MOV, MKV, or AVI."
-        )
+    ext = _validate_video_extension(init_data.filename)
         
     user_prefix = _get_user_storage_prefix(match)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
@@ -1172,7 +1182,7 @@ def complete_multipart(match_id: str, complete_data: MultipartComplete, backgrou
     _verify_match_owner(match, current_user)
     
     orig_filename = complete_data.original_filename
-    ext = os.path.splitext(orig_filename)[1].lower() or ".mp4"
+    ext = _validate_video_extension(orig_filename)
     user_prefix = _get_user_storage_prefix(match)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
     remote_path = f"uploads/{unique_storage_name}"
@@ -1218,13 +1228,16 @@ def complete_multipart(match_id: str, complete_data: MultipartComplete, backgrou
 @app.get("/api/matches/{match_id}/upload/parts")
 def list_parts(match_id: str, upload_id: str, original_filename: str, current_user: dict = Depends(get_current_user)):
     """Lists already uploaded parts for an active multipart upload session."""
-    try:
-        record = db.get_match(match_id)
-        match = Match.model_validate(record) if record else None
-    except Exception:
-        match = None
-    user_prefix = _get_user_storage_prefix(match or current_user)
-    ext = os.path.splitext(original_filename)[1].lower() or ".mp4"
+    record = db.get_match(match_id)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Match with ID {match_id} not found."
+        )
+    match = Match.model_validate(record)
+    _verify_match_owner(match, current_user)
+    user_prefix = _get_user_storage_prefix(match)
+    ext = _validate_video_extension(original_filename)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
     remote_path = f"uploads/{unique_storage_name}"
     
@@ -1301,14 +1314,14 @@ def stream_match_preview(match_id: str, request: Request, background_tasks: Back
     target_filename = None
     queued_preview = False
 
+    height = record.get("height")
     if res == "480p":
         target_filename = preview_480 or preview_720
-        if not preview_480:
+        if not preview_480 and ((height or 0) > 480 or not height):
             background_tasks.add_task(enqueue_match_previews, match_id)
             queued_preview = True
     else:  # 720p or default
         target_filename = preview_720 or preview_480
-        height = record.get("height")
         if res in (None, "720p") and not preview_720 and ((height or 0) > 720 or not height):
             background_tasks.add_task(enqueue_match_previews, match_id)
             queued_preview = True
@@ -1344,7 +1357,12 @@ def stream_match_preview(match_id: str, request: Request, background_tasks: Back
                 return StreamingResponse(stream_data["iter"], status_code=stream_data["status_code"], headers=headers)
 
     # Fall back to standard match video stream and auto-trigger preview generation in background
-    if not queued_preview:
+    needs_preview_for_res = (
+        ((height or 0) > 480 or not height)
+        if res == "480p"
+        else ((height or 0) > 720 or not height)
+    )
+    if not queued_preview and needs_preview_for_res:
         background_tasks.add_task(enqueue_match_previews, match_id)
     return stream_match_video(match_id, request)
 
@@ -1359,21 +1377,35 @@ def get_match_thumbnail(match_id: str, time: float = 0.0):
     if not match.video_filename:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Match does not have an uploaded video yet.")
         
-    local_base = getattr(storage, "base_dir", "storage")
-    local_path = os.path.join(local_base, "uploads", match.video_filename)
-    if not os.path.exists(local_path):
-        # If running in S3 mode (or file not present locally), fetch from storage provider
-        success_download = storage.download_file(f"uploads/{match.video_filename}", local_path)
-        if not success_download or not os.path.exists(local_path):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video file missing on server or storage bucket.")
+    from app.storage import S3StorageProvider
+    is_s3 = isinstance(storage, S3StorageProvider) or os.getenv("STORAGE_TYPE") == "s3"
 
-        
-    temp_thumb_dir = os.path.join(local_base, "temp_thumbs")
+    temp_thumb_dir = os.path.join(tempfile.gettempdir(), "tt_thumbs")
+    os.makedirs(temp_thumb_dir, exist_ok=True)
     thumb_path = os.path.join(temp_thumb_dir, f"{match_id}_{int(time * 100)}.jpg")
     
     if not os.path.exists(thumb_path):
+        if is_s3:
+            video_source = storage.get_download_url(f"uploads/{match.video_filename}", expiration=600)
+            if not video_source:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Video file missing on server or storage bucket."
+                )
+        else:
+            local_base = getattr(storage, "base_dir", "storage")
+            local_path = os.path.join(local_base, "uploads", match.video_filename)
+            if not os.path.exists(local_path):
+                success_download = storage.download_file(f"uploads/{match.video_filename}", local_path)
+                if not success_download or not os.path.exists(local_path):
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Video file missing on server or storage bucket."
+                    )
+            video_source = local_path
+
         from app.video_utils import generate_frame_thumbnail
-        success = generate_frame_thumbnail(local_path, thumb_path, timestamp=time)
+        success = generate_frame_thumbnail(video_source, thumb_path, timestamp=time)
         if not success:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1384,12 +1416,23 @@ def get_match_thumbnail(match_id: str, time: float = 0.0):
 
 
 @app.post("/api/matches/{match_id}/upload/abort")
-def abort_multipart(match_id: str, upload_id: str, original_filename: str):
+def abort_multipart(
+    match_id: str,
+    upload_id: str,
+    original_filename: str,
+    current_user: dict = Depends(get_current_user),
+):
     """Aborts a multipart upload and deletes all uploaded temporary chunks."""
     record = db.get_match(match_id)
-    match = Match.model_validate(record) if record else None
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Match with ID {match_id} not found."
+        )
+    match = Match.model_validate(record)
+    _verify_match_owner(match, current_user)
     user_prefix = _get_user_storage_prefix(match)
-    ext = os.path.splitext(original_filename)[1].lower() or ".mp4"
+    ext = _validate_video_extension(original_filename)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
     remote_path = f"uploads/{unique_storage_name}"
     

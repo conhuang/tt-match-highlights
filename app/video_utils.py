@@ -73,7 +73,7 @@ def extract_video_metadata(video_path: str) -> Dict[str, Any]:
             "-of", "json",
             video_path
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
         data = json.loads(result.stdout)
         
         if "streams" not in data or not data["streams"]:
@@ -107,23 +107,39 @@ def extract_video_metadata(video_path: str) -> Dict[str, Any]:
 def generate_frame_thumbnail(video_path: str, output_path: str, timestamp: float = 0.0) -> bool:
     """
     Extracts a JPEG frame snapshot at the specified timestamp using FFmpeg.
+    Supports both local file paths and HTTP/HTTPS URLs (using fast range seeking).
     """
-    if not os.path.exists(video_path):
+    is_url = video_path.startswith(("http://", "https://"))
+    if not is_url and not os.path.exists(video_path):
         return False
         
     try:
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        out_dir = os.path.dirname(output_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
         cmd = [
             "ffmpeg",
             "-y",
             "-ss", str(timestamp),
+        ]
+        if is_url:
+            cmd.extend([
+                "-reconnect", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5",
+            ])
+        cmd.extend([
             "-i", video_path,
             "-vframes", "1",
             "-q:v", "2",
-            output_path
-        ]
-        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            output_path,
+        ])
+        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
         return result.returncode == 0 and os.path.exists(output_path)
+    except subprocess.TimeoutExpired:
+        logger.warning(f"Thumbnail generation timed out after 30s at {timestamp}s for {video_path}")
+        _cleanup_partial_output(output_path)
+        return False
     except Exception as e:
         logger.error(f"Thumbnail generation error at {timestamp}s: {e}")
         return False
