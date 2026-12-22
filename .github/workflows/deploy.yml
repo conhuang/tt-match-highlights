@@ -103,12 +103,15 @@ jobs:
         env:
           AWS_REGION: ${{ env.AWS_REGION }}
           EC2_INSTANCE_ID: ${{ env.EC2_INSTANCE_ID }}
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
           ECR_REPOSITORY: ${{ env.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
           GIT_COMMIT_SHA: ${{ github.sha }}
           S3_BUCKET_NAME: "tt-video-editor-storage"
           DYNAMODB_TABLE_NAME: "tt_video_editor_matches"
           ALLOWED_BETA_EMAILS: ${{ vars.ALLOWED_BETA_EMAILS || secrets.ALLOWED_BETA_EMAILS }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET_SSM_PARAM: ${{ vars.GOOGLE_CLIENT_SECRET_SSM_PARAM }}
         run: |
           chmod +x ./deploy.sh
           ./deploy.sh

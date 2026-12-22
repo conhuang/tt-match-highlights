@@ -16,8 +16,27 @@ if src_dir not in sys.path:
 
 from app.models import Match, RenderJob
 from app.video_utils import extract_video_metadata
+from tt_video_editor.color_utils import (
+    HDR_TRANSFER_FUNCTIONS,
+    NCLC_MATRIX_MAP,
+    NCLC_PRIMARIES_MAP,
+    NCLC_TRANSFER_MAP,
+    SCALE_MATRIX_MAP,
+    build_card_video_filter,
+    build_h264_color_bsf,
+    build_hdr_to_sdr_filter,
+    build_overlay_video_filter,
+    build_sdr_clip_video_filter,
+    get_nclc_codes,
+    get_scale_color_matrix,
+    parse_stream_color_metadata,
+    resolve_output_color_metadata,
+)
 
 logger = logging.getLogger(__name__)
+
+renders_update_lock = threading.Lock()
+
 
 def update_render_job_status(
     match_id: str,
@@ -33,29 +52,30 @@ def update_render_job_status(
     video_duration_seconds: Optional[float] = None
 ):
     """Helper function to update a specific render job inside a match's renders array."""
-    record = db_repo.get_match(match_id)
-    if not record:
-        return
-    
-    match = Match.model_validate(record)
-    updated_renders = []
-    for r in match.renders:
-        if r.id == render_id:
-            r.status = status
-            r.progress = progress
-            r.stage = stage
-            r.error = error
-            if filename:
-                r.filename = filename
-            if completed_at:
-                r.completed_at = completed_at
-            if render_duration_seconds is not None:
-                r.render_duration_seconds = render_duration_seconds
-            if video_duration_seconds is not None:
-                r.video_duration_seconds = video_duration_seconds
-        updated_renders.append(r.model_dump())
-    
-    db_repo.update_match_fields(match_id, {"renders": updated_renders})
+    with renders_update_lock:
+        record = db_repo.get_match(match_id)
+        if not record:
+            return
+        
+        match = Match.model_validate(record)
+        updated_renders = []
+        for r in match.renders:
+            if r.id == render_id:
+                r.status = status
+                r.progress = progress
+                r.stage = stage
+                r.error = error
+                if filename:
+                    r.filename = filename
+                if completed_at:
+                    r.completed_at = completed_at
+                if render_duration_seconds is not None:
+                    r.render_duration_seconds = render_duration_seconds
+                if video_duration_seconds is not None:
+                    r.video_duration_seconds = video_duration_seconds
+            updated_renders.append(r.model_dump())
+        
+        db_repo.update_match_fields(match_id, {"renders": updated_renders})
 
 
 CANCELLED_RENDER_JOBS = set()
@@ -185,31 +205,40 @@ def probe_video_stream_info(
     output_fps = None
     color_space, color_trc, color_primaries = "bt709", "bt709", "bt709"
     is_hdr = False
+    audio_map: Optional[str] = "0:a:0?"
 
     try:
+        from app.video_utils import select_safe_audio_map
+
         cmd_fps = [
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=r_frame_rate,width,height,color_space,color_transfer,color_primaries",
+            "ffprobe", "-v", "error",
+            "-show_entries", "stream=codec_type,codec_name,codec_tag_string,r_frame_rate,width,height,color_space,color_transfer,color_primaries",
             "-of", "json", video_source_path
         ]
         res_fps = subprocess.run(cmd_fps, capture_output=True, text=True)
         data_fps = json.loads(res_fps.stdout)
-        if "streams" in data_fps and data_fps["streams"]:
-            st = data_fps["streams"][0]
-            if st.get("width") and st.get("height"):
-                orig_width, orig_height = int(st["width"]), int(st["height"])
-            if "r_frame_rate" in st:
-                num, den = map(float, st["r_frame_rate"].split("/"))
+        streams = data_fps.get("streams") or []
+        video_st = None
+        for s in streams:
+            ctype = s.get("codec_type")
+            if ctype == "video" or ctype is None:
+                video_st = s
+                break
+        if video_st:
+            if video_st.get("width") and video_st.get("height"):
+                orig_width, orig_height = int(video_st["width"]), int(video_st["height"])
+            if "r_frame_rate" in video_st:
+                num, den = map(float, video_st["r_frame_rate"].split("/"))
                 fps = num / den if den != 0 else 0
                 if fps > 0:
                     output_fps = str(fps)
-            cs = st.get("color_space")
-            ct = st.get("color_transfer")
-            cp = st.get("color_primaries")
-            if cs and ct and cp and cs != "unknown" and ct != "unknown" and cp != "unknown":
-                color_space, color_trc, color_primaries = cs, ct, cp
-            if "arib-std-b67" in color_trc.lower() or "smpte2084" in color_trc.lower() or "bt2020" in color_space.lower():
-                is_hdr = True
+            color_meta = parse_stream_color_metadata(video_st)
+            color_space = color_meta["color_space"]
+            color_trc = color_meta["color_trc"]
+            color_primaries = color_meta["color_primaries"]
+            is_hdr = color_meta["is_hdr"]
+        if any(s.get("codec_type") == "audio" for s in streams):
+            audio_map = select_safe_audio_map(streams)
     except Exception as e:
         logger.warning(f"ffprobe stream inspection error: {e}")
 
@@ -235,21 +264,9 @@ def probe_video_stream_info(
         "color_space": color_space,
         "color_trc": color_trc,
         "color_primaries": color_primaries,
-        "is_hdr": is_hdr
+        "is_hdr": is_hdr,
+        "audio_map": audio_map,
     }
-
-
-NCLC_PRIMARIES_MAP = {'bt709': 1, 'bt470m': 4, 'bt470bg': 5, 'smpte170m': 6, 'smpte240m': 7, 'film': 8, 'bt2020': 9, 'smpte428': 10, 'smpte431': 11, 'smpte432': 12}
-NCLC_TRANSFER_MAP = {'bt709': 1, 'gamma22': 4, 'gamma28': 5, 'smpte170m': 6, 'smpte240m': 7, 'linear': 8, 'log100': 9, 'log316': 10, 'iec61966-2-4': 11, 'bt1361e': 12, 'iec61966-2-1': 13, 'bt2020-10': 14, 'bt2020-12': 15, 'smpte2084': 16, 'arib-std-b67': 18}
-NCLC_MATRIX_MAP = {'gbr': 0, 'bt709': 1, 'fcc': 4, 'bt470bg': 5, 'smpte170m': 6, 'smpte240m': 7, 'ycgco': 8, 'bt2020nc': 9, 'bt2020c': 10}
-
-
-def get_nclc_codes(color_primaries: str, color_trc: str, color_space: str) -> Tuple[int, int, int]:
-    """Maps string color metadata names to integer NCLC VUI codes."""
-    cp = NCLC_PRIMARIES_MAP.get(color_primaries.lower(), 1)
-    ct = NCLC_TRANSFER_MAP.get(color_trc.lower(), 1)
-    cs = NCLC_MATRIX_MAP.get(color_space.lower(), 1)
-    return cp, ct, cs
 
 
 def build_ffmpeg_card_cmd(
@@ -263,22 +280,27 @@ def build_ffmpeg_card_cmd(
     color_trc: str,
     color_space: str,
     output_fps: str,
-    output_path: str
+    output_path: str,
+    is_hdr: bool = False,
 ) -> List[str]:
-    """Constructs FFmpeg command list for rendering an inter-game title card segment."""
-    cp, ct, cs = get_nclc_codes(color_primaries, color_trc, color_space)
-    bsf_opt = f"h264_metadata=colour_primaries={cp}:transfer_characteristics={ct}:matrix_coefficients={cs}"
+    """Constructs FFmpeg command list for rendering an inter-game title card segment with TV-range and SAR parity."""
+    out_primaries, out_trc, out_space = resolve_output_color_metadata(
+        color_primaries, color_trc, color_space, is_hdr=is_hdr
+    )
+    bsf_opt = build_h264_color_bsf(out_primaries, out_trc, out_space, full_range=False)
+    vf = build_card_video_filter(width, height, out_space)
     return [
         "ffmpeg", "-y", "-loop", "1", "-i", card_path,
         "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
         "-t", str(duration),
-        "-vf", f"scale={width}:{height}",
+        "-vf", vf,
         "-c:v", encoder
     ] + encoder_opts + [
         "-bsf:v", bsf_opt,
-        "-color_primaries", color_primaries,
-        "-color_trc", color_trc,
-        "-colorspace", color_space,
+        "-color_primaries", out_primaries,
+        "-color_trc", out_trc,
+        "-colorspace", out_space,
+        "-color_range", "tv",
         "-pix_fmt", "yuv420p",
         "-r", output_fps,
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
@@ -299,9 +321,11 @@ def build_ffmpeg_clip_cmd(
     color_trc: str,
     color_space: str,
     output_fps: str,
-    output_path: str
+    output_path: str,
+    is_hdr: bool = False,
+    audio_map: Optional[str] = "0:a:0?",
 ) -> List[str]:
-    """Constructs FFmpeg command list for rendering a rally video clip segment."""
+    """Constructs FFmpeg command list for rendering a rally video clip segment with optional HDR tone-mapping."""
     http_opts: List[str] = []
     if video_input_source.startswith(("http://", "https://")):
         # Reuse TCP/TLS connections across byte-range seeks and recover cleanly from transient disconnects
@@ -312,17 +336,48 @@ def build_ffmpeg_clip_cmd(
             "-multiple_requests", "1",
         ]
 
-    filter_graph = f"scale={width}:{height}[vscaled]"
-    if overlay_path and os.path.exists(overlay_path):
-        filter_graph = f"[0:v]scale={width}:{height}[vscaled];[vscaled][1:v]overlay=0:0[outv]"
+    out_primaries, out_trc, out_space = resolve_output_color_metadata(
+        color_primaries, color_trc, color_space, is_hdr=is_hdr
+    )
+
+    if is_hdr:
+        base_video_filter = build_hdr_to_sdr_filter(
+            width=width,
+            height=height,
+            source_color_primaries=color_primaries,
+            source_color_trc=color_trc,
+            source_color_space=color_space,
+        )
+    else:
+        base_video_filter = build_sdr_clip_video_filter(width, height)
+
+    has_overlay = bool(overlay_path and os.path.exists(overlay_path))
+    if has_overlay:
+        overlay_filter = build_overlay_video_filter(out_space)
+        filter_graph = (
+            f"[0:v]{base_video_filter}[vscaled];"
+            f"[1:v]{overlay_filter}[ov];"
+            f"[vscaled][ov]overlay=0:0[outv]"
+        )
         map_v = "[outv]"
         inputs = http_opts + ["-i", video_input_source, "-i", overlay_path]
+        next_input_idx = 2
     else:
+        filter_graph = f"[0:v]{base_video_filter}[vscaled]"
         map_v = "[vscaled]"
         inputs = http_opts + ["-i", video_input_source]
+        next_input_idx = 1
 
-    cp, ct, cs = get_nclc_codes(color_primaries, color_trc, color_space)
-    bsf_opt = f"h264_metadata=colour_primaries={cp}:transfer_characteristics={ct}:matrix_coefficients={cs}"
+    extra_output_flags: List[str] = []
+    if audio_map:
+        effective_audio_map = audio_map
+    else:
+        # Source has only unsupported audio (e.g. apac-only); synthesize silent stereo AAC for concat parity
+        inputs = inputs + ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+        effective_audio_map = f"{next_input_idx}:a:0"
+        extra_output_flags.append("-shortest")
+
+    bsf_opt = build_h264_color_bsf(out_primaries, out_trc, out_space, full_range=False)
 
     return [
         "ffmpeg", "-y",
@@ -331,16 +386,18 @@ def build_ffmpeg_clip_cmd(
     ] + inputs + [
         "-filter_complex", filter_graph,
         "-map", map_v,
-        "-map", "0:a:0?",
+        "-map", effective_audio_map,
         "-c:v", encoder
     ] + encoder_opts + [
         "-bsf:v", bsf_opt,
-        "-color_primaries", color_primaries,
-        "-color_trc", color_trc,
-        "-colorspace", color_space,
+        "-color_primaries", out_primaries,
+        "-color_trc", out_trc,
+        "-colorspace", out_space,
+        "-color_range", "tv",
         "-pix_fmt", "yuv420p",
         "-r", output_fps,
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+        "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+    ] + extra_output_flags + [
         output_path
     ]
 
@@ -350,20 +407,24 @@ def build_ffmpeg_concat_cmd(
     output_path: str,
     color_primaries: str = "bt709",
     color_trc: str = "bt709",
-    color_space: str = "bt709"
+    color_space: str = "bt709",
+    is_hdr: bool = False,
 ) -> List[str]:
     """Constructs FFmpeg command list for concatenating rendered video segments with container-level NCLC color metadata."""
-    cp, ct, cs = get_nclc_codes(color_primaries, color_trc, color_space)
-    bsf_opt = f"h264_metadata=colour_primaries={cp}:transfer_characteristics={ct}:matrix_coefficients={cs}"
+    out_primaries, out_trc, out_space = resolve_output_color_metadata(
+        color_primaries, color_trc, color_space, is_hdr=is_hdr
+    )
+    bsf_opt = build_h264_color_bsf(out_primaries, out_trc, out_space, full_range=False)
     return [
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0",
         "-i", concat_list_path,
         "-c", "copy",
         "-bsf:v", bsf_opt,
-        "-color_primaries", color_primaries,
-        "-color_trc", color_trc,
-        "-colorspace", color_space,
+        "-color_primaries", out_primaries,
+        "-color_trc", out_trc,
+        "-colorspace", out_space,
+        "-color_range", "tv",
         "-movflags", "+faststart",
         output_path
     ]
@@ -555,6 +616,13 @@ def execute_render_job(
         color_space = stream_info["color_space"]
         color_trc = stream_info["color_trc"]
         color_primaries = stream_info["color_primaries"]
+        is_hdr = bool(stream_info.get("is_hdr", False))
+        audio_map = stream_info.get("audio_map", "0:a:0?")
+        if is_hdr:
+            logger.info(
+                f"HDR source detected ({color_primaries}/{color_trc}/{color_space}) for match {match_id}; "
+                "tone-mapping render output to BT.709 SDR."
+            )
 
         # 2. Encoder Selection (-preset superfast + bounded threads for CPU / Linux)
         is_macos = sys.platform == "darwin"
@@ -698,7 +766,8 @@ def execute_render_job(
                         color_trc=color_trc,
                         color_space=color_space,
                         output_fps=output_fps,
-                        output_path=seg_output
+                        output_path=seg_output,
+                        is_hdr=is_hdr,
                     )
                     run_cancellable_cmd(cmd, render_id)
 
@@ -719,7 +788,9 @@ def execute_render_job(
                         color_trc=color_trc,
                         color_space=color_space,
                         output_fps=output_fps,
-                        output_path=seg_output
+                        output_path=seg_output,
+                        is_hdr=is_hdr,
+                        audio_map=audio_map,
                     )
                     run_cancellable_cmd(cmd, render_id)
 
@@ -739,7 +810,8 @@ def execute_render_job(
             local_output_path,
             color_primaries=color_primaries,
             color_trc=color_trc,
-            color_space=color_space
+            color_space=color_space,
+            is_hdr=is_hdr,
         )
         run_cancellable_cmd(concat_cmd, render_id)
 

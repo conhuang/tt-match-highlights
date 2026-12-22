@@ -102,11 +102,12 @@ class TestGeneratePreviewVideoUtils(unittest.TestCase):
             self.assertIn("-bsf:v", cmd)
             self.assertEqual(
                 cmd[cmd.index("-bsf:v") + 1],
-                "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
+                "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0",
             )
             self.assertEqual(cmd[cmd.index("-color_primaries") + 1], "bt709")
             self.assertEqual(cmd[cmd.index("-color_trc") + 1], "bt709")
             self.assertEqual(cmd[cmd.index("-colorspace") + 1], "bt709")
+            self.assertEqual(cmd[cmd.index("-color_range") + 1], "tv")
 
             # AAC re-encode instead of stream copy
             self.assertEqual(cmd[cmd.index("-c:a") + 1], "aac")
@@ -398,12 +399,41 @@ class TestPreviewPipelineAndEndpoints(unittest.TestCase):
 
         mock_ensure.side_effect = check_file_exists_during_preview
 
-        with patch.object(main_mod, "storage", mock_s3):
+        with patch.object(main_mod, "storage", mock_s3), patch.dict(os.environ, {"ENABLE_S3_FASTSTART": "true"}):
             main_mod.process_post_upload_tasks(match_id, f"uploads/admin/{match_id}.mp4", local_file)
 
         self.assertTrue(existed_during_preview["val"], "local_file_path must exist while ensure_match_previews runs")
         self.assertFalse(os.path.exists(local_file), "S3 temp file must be deleted in finally")
         self.assertFalse(os.path.exists(faststart_leftover), "Leftover .faststart.mp4 must be deleted in finally")
+
+    @patch("app.main.ensure_match_previews")
+    @patch("app.video_utils.extract_video_metadata")
+    @patch("app.video_utils.optimize_video_for_faststart")
+    def test_process_post_upload_tasks_s3_skips_raw_download_by_default(
+        self, mock_faststart, mock_extract, mock_ensure
+    ):
+        """By default in S3 mode (ENABLE_S3_FASTSTART unset), skip multi-GB raw download and probe via presigned URL."""
+        match_id = "s3_skip_download_default"
+        self.test_db.create_match(
+            Match(id=match_id, name="S3 Skip Download", player1="A", player2="B", video_filename=f"admin/{match_id}.mov").model_dump()
+        )
+        local_file = os.path.join(self.tmpdir, "s3_skip", f"{match_id}.mov")
+        mock_s3 = MagicMock(spec=S3StorageProvider)
+        mock_s3.get_download_url.return_value = "https://s3.example.com/uploads/admin/s3_skip_download_default.mov?sig=1"
+        mock_extract.return_value = {"fps": 60.0, "duration": 1343.5, "width": 1920, "height": 1080}
+
+        with patch.object(main_mod, "storage", mock_s3), patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ENABLE_S3_FASTSTART", None)
+            main_mod.process_post_upload_tasks(match_id, f"uploads/admin/{match_id}.mov", local_file)
+
+        mock_s3.download_file.assert_not_called()
+        mock_faststart.assert_not_called()
+        mock_s3.get_download_url.assert_called_once_with(f"uploads/admin/{match_id}.mov", expiration=3600)
+        mock_extract.assert_called_once_with("https://s3.example.com/uploads/admin/s3_skip_download_default.mov?sig=1")
+        mock_ensure.assert_called_once_with(match_id, local_file_hint=None)
+        updated = self.test_db.get_match(match_id)
+        self.assertEqual(updated["height"], 1080)
+        self.assertEqual(updated["duration"], 1343.5)
 
     @patch("app.main.ensure_match_previews", side_effect=RuntimeError("boom"))
     @patch("app.video_utils.extract_video_metadata", return_value={"fps": 30.0})
@@ -428,7 +458,7 @@ class TestPreviewPipelineAndEndpoints(unittest.TestCase):
 
         mock_s3.download_file.side_effect = fake_download
 
-        with patch.object(main_mod, "storage", mock_s3):
+        with patch.object(main_mod, "storage", mock_s3), patch.dict(os.environ, {"ENABLE_S3_FASTSTART": "true"}):
             main_mod.process_post_upload_tasks(match_id, f"uploads/{match_id}.mp4", local_file)
 
         self.assertFalse(os.path.exists(local_file))
