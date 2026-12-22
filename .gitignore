@@ -44,6 +44,9 @@ app/static/assets/
 app/static/index.html
 
 skills-lock.json
-.agents/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/architecture/
 *.egg-info/
 .worktrees/
