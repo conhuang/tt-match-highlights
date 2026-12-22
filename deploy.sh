@@ -17,6 +17,7 @@ SKIP_WORKER_RESTART="${SKIP_WORKER_RESTART:-false}"
 ALLOWED_BETA_EMAILS="${ALLOWED_BETA_EMAILS:-}"
 ADMIN_EMAILS="${ADMIN_EMAILS:-}"
 GOOGLE_CLIENT_ID="${GOOGLE_CLIENT_ID:-}"
+GOOGLE_CLIENT_SECRET_SSM_PARAM="${GOOGLE_CLIENT_SECRET_SSM_PARAM:-}"
 DRY_RUN="${DRY_RUN:-false}"
 
 IMAGE="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
@@ -45,6 +46,7 @@ assert_no_newline "SKIP_WORKER_RESTART" "$SKIP_WORKER_RESTART"
 assert_no_newline "ALLOWED_BETA_EMAILS" "$ALLOWED_BETA_EMAILS"
 assert_no_newline "ADMIN_EMAILS" "$ADMIN_EMAILS"
 assert_no_newline "GOOGLE_CLIENT_ID" "$GOOGLE_CLIENT_ID"
+assert_no_newline "GOOGLE_CLIENT_SECRET_SSM_PARAM" "$GOOGLE_CLIENT_SECRET_SSM_PARAM"
 
 build_remote_script() {
   # Shell-escape every injected variable so special characters cannot break remote execution.
@@ -64,6 +66,7 @@ build_remote_script() {
     printf 'ALLOWED_BETA_EMAILS=%q\n' "$ALLOWED_BETA_EMAILS"
     printf 'ADMIN_EMAILS=%q\n' "$ADMIN_EMAILS"
     printf 'GOOGLE_CLIENT_ID=%q\n' "$GOOGLE_CLIENT_ID"
+    printf 'GOOGLE_CLIENT_SECRET_SSM_PARAM=%q\n' "$GOOGLE_CLIENT_SECRET_SSM_PARAM"
     cat <<'EOF'
 
 UPSTREAM_CONF="/etc/nginx/conf.d/tt_upstream.inc"
@@ -79,6 +82,17 @@ cleanup_temp() {
 }
 trap cleanup_temp EXIT
 
+GOOGLE_CLIENT_SECRET_VAL=""
+if [ -n "$GOOGLE_CLIENT_SECRET_SSM_PARAM" ]; then
+  GOOGLE_CLIENT_SECRET_VAL="$(aws ssm get-parameter \
+    --name "$GOOGLE_CLIENT_SECRET_SSM_PARAM" \
+    --with-decryption \
+    --region "$AWS_REGION" \
+    --query Parameter.Value \
+    --output text 2>/dev/null || true)"
+  GOOGLE_CLIENT_SECRET_VAL="$(printf '%s' "$GOOGLE_CLIENT_SECRET_VAL" | tr -d '\r\n')"
+fi
+
 chmod 600 "$ENV_FILE"
 {
   printf 'STORAGE_TYPE=s3\n'
@@ -92,6 +106,7 @@ chmod 600 "$ENV_FILE"
   printf 'ALLOWED_BETA_EMAILS=%s\n' "$ALLOWED_BETA_EMAILS"
   printf 'ADMIN_EMAILS=%s\n' "$ADMIN_EMAILS"
   printf 'GOOGLE_CLIENT_ID=%s\n' "$GOOGLE_CLIENT_ID"
+  printf 'GOOGLE_CLIENT_SECRET=%s\n' "$GOOGLE_CLIENT_SECRET_VAL"
   printf 'AWS_REGION=%s\n' "$AWS_REGION"
   printf 'GIT_COMMIT_SHA=%s\n' "$GIT_SHA"
 } > "$ENV_FILE"

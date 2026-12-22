@@ -219,6 +219,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     onDeleteMatch={onDeleteMatch}
                 />
             </section>
+
+            <footer className="app-legal-footer">
+                <span>Table Tennis Automator</span>
+                <div className="app-legal-links">
+                    <a href="/privacy">Privacy Policy</a>
+                    <span aria-hidden="true">&middot;</span>
+                    <a href="/terms">Terms of Service</a>
+                    <span aria-hidden="true">&middot;</span>
+                    <a href="mailto:conhuang01@gmail.com">conhuang01@gmail.com</a>
+                </div>
+            </footer>
         </div>
     );
 };

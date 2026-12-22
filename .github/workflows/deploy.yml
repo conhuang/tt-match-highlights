@@ -151,6 +151,7 @@ jobs:
           ALLOWED_BETA_EMAILS: ${{ vars.ALLOWED_BETA_EMAILS || secrets.ALLOWED_BETA_EMAILS }}
           ADMIN_EMAILS: ${{ vars.ADMIN_EMAILS || secrets.ADMIN_EMAILS }}
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET_SSM_PARAM: ${{ vars.GOOGLE_CLIENT_SECRET_SSM_PARAM }}
         run: |
           chmod +x ./deploy.sh
           ./deploy.sh

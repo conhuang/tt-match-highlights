@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Lock, ShieldAlert, LogIn } from 'lucide-react';
+import { Film, LogIn, ShieldAlert, ShieldCheck, Trophy, UploadCloud } from 'lucide-react';
 
 interface GoogleLoginModalProps {
     onLoginSuccess: (idToken: string, userProfile: any) => void;
@@ -78,42 +78,72 @@ export const GoogleLoginModal: React.FC<GoogleLoginModalProps> = ({ onLoginSucce
     const activeError = errorMessage || localError;
 
     return (
-        <div className="modal-backdrop">
-            <div className="modal-content auth-modal-card">
+        <div className="auth-landing-shell">
+            <main className="modal-content auth-modal-card">
                 <div className="auth-modal-icon-badge">
-                    <Lock size={28} />
+                    <Trophy size={28} />
                 </div>
 
-                <h2 className="auth-modal-title">
-                    Beta Tester Sign In
-                </h2>
+                <h1 className="auth-modal-title">
+                    Table Tennis Automator
+                </h1>
 
                 <p className="auth-modal-subtitle">
-                    Access to this Table Tennis Video Editor release is currently restricted to authorized Beta Testers.
+                    Turn raw table tennis match recordings into scored match videos and highlight reels,
+                    with optional one-click publishing directly to your own YouTube channel.
                 </p>
 
-                {activeError && (
-                    <div className="auth-modal-error">
-                        <ShieldAlert size={20} className="icon-btn-base" />
-                        <span>{activeError}</span>
-                    </div>
-                )}
+                <ul className="auth-feature-list" aria-label="Key features">
+                    <li className="auth-feature-item">
+                        <Film size={16} className="auth-feature-icon" />
+                        <span>Upload match footage and log points, timeouts, and highlight rallies</span>
+                    </li>
+                    <li className="auth-feature-item">
+                        <Trophy size={16} className="auth-feature-icon" />
+                        <span>Render scored full-match and highlight videos with live scoreboard overlays</span>
+                    </li>
+                    <li className="auth-feature-item">
+                        <UploadCloud size={16} className="auth-feature-icon" />
+                        <span>Optionally stream rendered videos straight to your YouTube channel without re-uploading</span>
+                    </li>
+                </ul>
 
-                {clientId ? (
-                    <div className="auth-modal-btn-wrap">
-                        <div id="google-signin-button-container" />
+                <div className="auth-signin-section">
+                    <div className="auth-signin-heading">
+                        <ShieldCheck size={15} />
+                        <span>Sign in with Google to access your matches</span>
                     </div>
-                ) : (
-                    <div className="auth-modal-warning">
-                        <LogIn size={16} style={{ marginBottom: '4px' }} />
-                        <div><strong>Note:</strong> Set <code>VITE_GOOGLE_CLIENT_ID</code> in environment to enable One-Click Google Login.</div>
-                    </div>
-                )}
 
-                <div className="auth-modal-footer-text">
-                    Need access? Contact the administrator to whitelist your Google email address.
+                    {activeError && (
+                        <div className="auth-modal-error" role="alert">
+                            <ShieldAlert size={20} className="icon-btn-base" />
+                            <span>{activeError}</span>
+                        </div>
+                    )}
+
+                    {clientId ? (
+                        <div className="auth-modal-btn-wrap">
+                            <div id="google-signin-button-container" />
+                        </div>
+                    ) : (
+                        <div className="auth-modal-warning">
+                            <LogIn size={16} className="auth-warning-icon" />
+                            <div><strong>Note:</strong> Set <code>VITE_GOOGLE_CLIENT_ID</code> in environment to enable One-Click Google Login.</div>
+                        </div>
+                    )}
+
+                    <p className="auth-beta-note">
+                        Currently in Beta. Need access or have questions? Contact{' '}
+                        <a href="mailto:conhuang01@gmail.com">conhuang01@gmail.com</a>.
+                    </p>
                 </div>
-            </div>
+
+                <footer className="auth-legal-footer">
+                    <a href="/privacy">Privacy Policy</a>
+                    <span aria-hidden="true">&middot;</span>
+                    <a href="/terms">Terms of Service</a>
+                </footer>
+            </main>
         </div>
     );
 };

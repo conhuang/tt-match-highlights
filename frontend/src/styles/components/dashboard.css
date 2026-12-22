@@ -435,20 +435,31 @@
     font-size: 0.9rem;
 }
 
-/* Auth Modal */
+/* Public Landing & Auth Screen */
+.auth-landing-shell {
+    min-height: calc(100vh - 6rem);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem 0;
+}
+
 .auth-modal-card {
-    max-width: 440px;
-    padding: 2.5rem 2rem;
+    max-width: 540px;
+    padding: 2.25rem 2rem;
     text-align: center;
+    background: var(--card-bg);
     border-radius: var(--radius-lg);
     border: 1px solid var(--card-border);
+    box-shadow: 0 20px 44px rgba(0, 0, 0, 0.45);
 }
 
 .auth-modal-icon-badge {
     width: 56px;
     height: 56px;
-    margin: 0 auto 1.25rem;
-    background: rgba(99, 102, 241, 0.15);
+    margin: 0 auto 1.15rem;
+    background: var(--accent-blue-glow);
+    border: 1px solid rgba(59, 130, 246, 0.3);
     border-radius: 50%;
     display: flex;
     align-items: center;
@@ -457,7 +468,7 @@
 }
 
 .auth-modal-title {
-    font-size: 1.5rem;
+    font-size: 1.65rem;
     font-weight: 700;
     margin: 0 0 0.5rem;
     color: var(--text-primary);
@@ -465,17 +476,59 @@
 
 .auth-modal-subtitle {
     color: var(--text-secondary);
-    font-size: 0.9rem;
-    line-height: 1.5;
-    margin: 0 0 1.75rem;
+    font-size: 0.92rem;
+    line-height: 1.55;
+    margin: 0 0 1.4rem;
+}
+
+.auth-feature-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    text-align: left;
+    margin: 0 0 1.5rem;
+    padding: 1rem 1.1rem;
+    background: var(--card-bg-elevated);
+    border: 1px solid var(--card-border);
+    border-radius: var(--radius-md);
+}
+
+.auth-feature-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.65rem;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    line-height: 1.45;
+}
+
+.auth-feature-icon {
+    flex-shrink: 0;
+    margin-top: 2px;
+    color: var(--accent-blue-light);
+}
+
+.auth-signin-section {
+    padding-top: 0.25rem;
+}
+
+.auth-signin-heading {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.84rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin-bottom: 0.6rem;
 }
 
 .auth-modal-error {
-    margin: 0 0 1.5rem;
+    margin: 0.5rem 0 1.25rem;
     padding: 0.85rem 1rem;
-    background: rgba(239, 68, 68, 0.12);
+    background: var(--accent-red-glow);
     border: 1px solid rgba(239, 68, 68, 0.3);
-    border-radius: 10px;
+    border-radius: var(--radius-md);
     color: var(--accent-red-light);
     font-size: 0.85rem;
     display: flex;
@@ -487,21 +540,88 @@
 .auth-modal-btn-wrap {
     display: flex;
     justify-content: center;
-    margin: 1rem 0;
+    margin: 0.85rem 0;
 }
 
 .auth-modal-warning {
-    padding: 1rem;
-    background: rgba(245, 158, 11, 0.1);
+    padding: 0.9rem 1rem;
+    background: var(--accent-amber-glow);
     border: 1px solid rgba(245, 158, 11, 0.3);
-    border-radius: 8px;
-    color: var(--accent-amber);
+    border-radius: var(--radius-sm);
+    color: var(--accent-amber-light);
     font-size: 0.82rem;
+    margin: 0.75rem 0;
 }
 
-.auth-modal-footer-text {
-    margin-top: 2rem;
+.auth-warning-icon {
+    margin-bottom: 0.25rem;
+}
+
+.auth-beta-note {
+    margin-top: 0.9rem;
     font-size: 0.78rem;
     color: var(--text-muted);
+}
+
+.auth-beta-note a {
+    color: var(--accent-blue-light);
+    text-decoration: none;
+}
+
+.auth-beta-note a:hover {
+    text-decoration: underline;
+}
+
+.auth-legal-footer {
+    margin-top: 1.5rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--card-border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.6rem;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+}
+
+.auth-legal-footer a {
+    color: var(--accent-blue-light);
+    text-decoration: none;
+}
+
+.auth-legal-footer a:hover {
+    text-decoration: underline;
+}
+
+/* Dashboard Footer */
+.app-legal-footer {
+    margin-top: 2rem;
+    padding-top: 1.1rem;
+    border-top: 1px solid var(--card-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    font-size: 0.82rem;
+    color: var(--text-muted);
+}
+
+.app-legal-links {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+}
+
+.app-legal-links a {
+    color: var(--text-secondary);
+    text-decoration: none;
+    transition: var(--transition);
+}
+
+.app-legal-links a:hover {
+    color: var(--accent-blue-light);
+    text-decoration: underline;
 }
 

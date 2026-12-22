@@ -1,13 +1,30 @@
 import React from 'react';
 import { RenderJob } from '../types';
-import { Play, Download, Trash2, Film, AlertCircle, XCircle, RefreshCw, Star, Zap, Clock } from 'lucide-react';
-import { Badge } from './ui';
+import {
+    Play,
+    Download,
+    Trash2,
+    Film,
+    AlertCircle,
+    XCircle,
+    RefreshCw,
+    Star,
+    Zap,
+    Clock,
+    UploadCloud,
+    ExternalLink,
+    CheckCircle2,
+    Sliders
+} from 'lucide-react';
+import { Badge, Button } from './ui';
 
 interface RenderHistoryProps {
     renders: RenderJob[];
     onPreviewRender: (renderUrl: string, label: string) => void;
     onDeleteRender: (renderId: string) => void;
     onCancelRender?: (renderId: string) => void;
+    onOpenYouTubeUpload?: (render: RenderJob) => void;
+    onCancelYouTubeUpload?: (renderId: string) => void;
     activePreviewUrl?: string | null;
     onResetToOriginalVideo?: () => void;
 }
@@ -25,6 +42,8 @@ export const RenderHistory: React.FC<RenderHistoryProps> = ({
     onPreviewRender,
     onDeleteRender,
     onCancelRender,
+    onOpenYouTubeUpload,
+    onCancelYouTubeUpload,
     activePreviewUrl,
     onResetToOriginalVideo
 }) => {
@@ -66,6 +85,10 @@ export const RenderHistory: React.FC<RenderHistoryProps> = ({
                         !isQueued &&
                         (stageLower.includes('paused') || stageLower.includes('resum'));
                     const isPreviewing = activePreviewUrl === render.video_url;
+                    const yt = render.youtube_upload;
+                    const isYtUploading = yt?.status === 'uploading';
+                    const isYtCompleted = yt?.status === 'completed' && Boolean(yt.video_url);
+                    const isYtFailed = yt?.status === 'failed';
 
                     const formattedUtc = render.created_at ? (
                         render.created_at.endsWith('Z') || render.created_at.includes('+')
@@ -159,6 +182,75 @@ export const RenderHistory: React.FC<RenderHistoryProps> = ({
                                 </div>
                             )}
 
+                            {isCompleted && isYtUploading && yt && (
+                                <div className="youtube-status-strip">
+                                    <div className="youtube-status-strip-row">
+                                        <Badge variant="rendering" icon={<RefreshCw size={12} className="spin-icon" />}>
+                                            Uploading to YouTube
+                                        </Badge>
+                                        {onCancelYouTubeUpload && (
+                                            <Button
+                                                variant="danger"
+                                                size="sm"
+                                                icon={<XCircle size={13} />}
+                                                onClick={() => onCancelYouTubeUpload(render.id)}
+                                            >
+                                                Cancel Upload
+                                            </Button>
+                                        )}
+                                    </div>
+                                    <progress
+                                        className="youtube-progress-bar"
+                                        value={yt.progress}
+                                        max={100}
+                                        aria-label="YouTube upload progress"
+                                    />
+                                    <div className="youtube-progress-meta">
+                                        <span>{yt.stage}</span>
+                                        <span>{yt.progress}%</span>
+                                    </div>
+                                </div>
+                            )}
+
+                            {isCompleted && isYtCompleted && yt && (
+                                <div className="youtube-status-strip">
+                                    <div className="youtube-status-strip-row">
+                                        <Badge variant="ready" icon={<CheckCircle2 size={12} />}>
+                                            Published to YouTube
+                                        </Badge>
+                                        <div className="youtube-status-links">
+                                            <a
+                                                href={yt.video_url!}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="youtube-link-btn youtube-watch-link"
+                                            >
+                                                <ExternalLink size={13} />
+                                                Watch on YouTube
+                                            </a>
+                                            {yt.studio_url && (
+                                                <a
+                                                    href={yt.studio_url}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    className="youtube-link-btn youtube-studio-link"
+                                                >
+                                                    <Sliders size={13} />
+                                                    YouTube Studio
+                                                </a>
+                                            )}
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+
+                            {isCompleted && isYtFailed && yt?.error && (
+                                <div className="youtube-error-strip" role="alert">
+                                    <AlertCircle size={14} />
+                                    <span>YouTube upload failed: {yt.error}</span>
+                                </div>
+                            )}
+
                             <div className="render-actions">
                                 {isInProgress && onCancelRender && (
                                     <button
@@ -199,6 +291,22 @@ export const RenderHistory: React.FC<RenderHistoryProps> = ({
                                             <Download size={13} />
                                             Download MP4
                                         </a>
+
+                                        {onOpenYouTubeUpload && !isYtUploading && (
+                                            <Button
+                                                variant="secondary"
+                                                size="sm"
+                                                className="youtube-action-btn"
+                                                icon={<UploadCloud size={14} />}
+                                                onClick={() => onOpenYouTubeUpload(render)}
+                                            >
+                                                {isYtCompleted
+                                                    ? 'Re-upload to YouTube'
+                                                    : isYtFailed
+                                                        ? 'Retry YouTube Upload'
+                                                        : 'Upload to YouTube'}
+                                            </Button>
+                                        )}
                                     </>
                                 )}
 

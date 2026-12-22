@@ -199,6 +199,12 @@
     border-color: rgba(245, 158, 11, 0.3);
 }
 
+.ui-badge-warning {
+    background: var(--accent-amber-glow);
+    color: var(--accent-amber);
+    border-color: rgba(245, 158, 11, 0.3);
+}
+
 .ui-badge-completed {
     background: rgba(16, 185, 129, 0.15);
     color: var(--accent-green-light);
