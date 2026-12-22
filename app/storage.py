@@ -48,7 +48,13 @@ class StorageProvider(ABC):
         pass
 
     @abstractmethod
-    def generate_presigned_upload_part_url(self, remote_name: str, upload_id: str, part_number: int) -> str:
+    def generate_presigned_upload_part_url(
+        self,
+        remote_name: str,
+        upload_id: str,
+        part_number: int,
+        expiration: int = 21600,
+    ) -> str:
         """Generates the URL where the browser can upload a specific chunk."""
         pass
 
@@ -79,6 +85,10 @@ class StorageProvider(ABC):
     def get_object_size(self, remote_name: str) -> Optional[int]:
         """Returns the size in bytes of the stored object, or None if unavailable."""
         return None
+
+    def object_exists(self, remote_name: str) -> bool:
+        """Returns True if the stored object exists, or False otherwise."""
+        return self.get_object_size(remote_name) is not None
 
     def invalidate_url_cache(self, remote_name: Optional[str] = None) -> None:
         """Invalidates cached pre-signed URLs (if caching is used by this provider)."""
@@ -145,7 +155,13 @@ class LocalStorageProvider(StorageProvider):
             
         return upload_id
 
-    def generate_presigned_upload_part_url(self, remote_name: str, upload_id: str, part_number: int) -> str:
+    def generate_presigned_upload_part_url(
+        self,
+        remote_name: str,
+        upload_id: str,
+        part_number: int,
+        expiration: int = 21600,
+    ) -> str:
         # Direct local client uploads to a server-proxy route
         return f"/api/matches/upload/part?upload_id={upload_id}&part_number={part_number}"
 
@@ -260,6 +276,9 @@ class LocalStorageProvider(StorageProvider):
         if os.path.exists(local_path):
             return os.path.getsize(local_path)
         return None
+
+    def object_exists(self, remote_name: str) -> bool:
+        return os.path.exists(self._get_local_path(remote_name))
 
 
 class S3StorageProvider(StorageProvider):
@@ -382,6 +401,22 @@ class S3StorageProvider(StorageProvider):
         except Exception:
             return None
 
+    def object_exists(self, remote_name: str) -> bool:
+        from botocore.exceptions import ClientError
+        try:
+            self.s3_client.head_object(Bucket=self.bucket_name, Key=remote_name)
+            return True
+        except ClientError as e:
+            error_code = str(e.response.get("Error", {}).get("Code", ""))
+            status_code = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if error_code in ("404", "NoSuchKey", "NotFound") or status_code == 404:
+                return False
+            logger.warning(f"S3 head_object error checking {remote_name}: {e}")
+            return False
+        except Exception as e:
+            logger.warning(f"Unexpected error checking S3 object existence for {remote_name}: {e}")
+            return False
+
     def delete_file(self, remote_name: str) -> bool:
         from botocore.exceptions import ClientError
         try:
@@ -400,7 +435,13 @@ class S3StorageProvider(StorageProvider):
         )
         return response["UploadId"]
 
-    def generate_presigned_upload_part_url(self, remote_name: str, upload_id: str, part_number: int) -> str:
+    def generate_presigned_upload_part_url(
+        self,
+        remote_name: str,
+        upload_id: str,
+        part_number: int,
+        expiration: int = 21600,
+    ) -> str:
         url = self.s3_client.generate_presigned_url(
             ClientMethod="upload_part",
             Params={
@@ -408,7 +449,8 @@ class S3StorageProvider(StorageProvider):
                 "Key": remote_name,
                 "UploadId": upload_id,
                 "PartNumber": part_number
-            }
+            },
+            ExpiresIn=expiration,
         )
         return url
 
