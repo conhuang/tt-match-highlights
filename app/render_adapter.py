@@ -35,6 +35,9 @@ from tt_video_editor.color_utils import (
 
 logger = logging.getLogger(__name__)
 
+renders_update_lock = threading.Lock()
+
+
 def update_render_job_status(
     match_id: str,
     render_id: str,
@@ -49,29 +52,30 @@ def update_render_job_status(
     video_duration_seconds: Optional[float] = None
 ):
     """Helper function to update a specific render job inside a match's renders array."""
-    record = db_repo.get_match(match_id)
-    if not record:
-        return
-    
-    match = Match.model_validate(record)
-    updated_renders = []
-    for r in match.renders:
-        if r.id == render_id:
-            r.status = status
-            r.progress = progress
-            r.stage = stage
-            r.error = error
-            if filename:
-                r.filename = filename
-            if completed_at:
-                r.completed_at = completed_at
-            if render_duration_seconds is not None:
-                r.render_duration_seconds = render_duration_seconds
-            if video_duration_seconds is not None:
-                r.video_duration_seconds = video_duration_seconds
-        updated_renders.append(r.model_dump())
-    
-    db_repo.update_match_fields(match_id, {"renders": updated_renders})
+    with renders_update_lock:
+        record = db_repo.get_match(match_id)
+        if not record:
+            return
+        
+        match = Match.model_validate(record)
+        updated_renders = []
+        for r in match.renders:
+            if r.id == render_id:
+                r.status = status
+                r.progress = progress
+                r.stage = stage
+                r.error = error
+                if filename:
+                    r.filename = filename
+                if completed_at:
+                    r.completed_at = completed_at
+                if render_duration_seconds is not None:
+                    r.render_duration_seconds = render_duration_seconds
+                if video_duration_seconds is not None:
+                    r.video_duration_seconds = video_duration_seconds
+            updated_renders.append(r.model_dump())
+        
+        db_repo.update_match_fields(match_id, {"renders": updated_renders})
 
 
 CANCELLED_RENDER_JOBS = set()

@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { Match, MatchEvent, RenderOptions } from '../types';
+import { Match, MatchEvent, RenderJob, RenderOptions } from '../types';
 import { WorkspaceHeader } from './WorkspaceHeader';
 import { VideoSection } from './VideoSection';
 import { StatusPanel } from './StatusPanel';
@@ -14,10 +14,12 @@ import {
     createRenderJob,
     fetchMatchRenders,
     deleteRenderJob,
-    cancelRenderJob
+    cancelRenderJob,
+    cancelYouTubeUpload
 } from '../services/api';
 import { RenderOptionsForm } from './RenderOptionsForm';
 import { FirstServerCard } from './FirstServerCard';
+import { YouTubeUploadModal } from './YouTubeUploadModal';
 
 const AUTOSAVE_DEBOUNCE_MS = 400;
 const VIDEO_RECOVERY_COOLDOWN_MS = 15000;
@@ -53,6 +55,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     const videoRef = useRef<HTMLVideoElement>(null);
     const [pendingStartTime, setPendingStartTime] = useState<number | null>(null);
     const [isRenderingJob, setIsRenderingJob] = useState<boolean>(false);
+    const [youtubeModalRender, setYoutubeModalRender] = useState<RenderJob | null>(null);
 
     // Derive primitive URL strings so useMemo only recomputes when an actual URL string changes
     const url480 = currentMatch.preview_resolutions?.['480p'] || `/api/matches/${currentMatch.id}/preview?res=480p`;
@@ -250,12 +253,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         }
     }, [currentMatch.id, activeVideoSrc, onMatchUpdated, mergeRefreshedVideoFields, activePreviewUrl, activePreviewRenderId, selectedResolution]);
 
-    // Polling for active render jobs progress — keyed strictly on match ID + boolean active flag
-    const hasActiveRender = Boolean(
-        currentMatch.renders?.some(r => r.status === 'rendering' || r.status === 'pending')
+    // Polling for active render jobs and YouTube uploads — keyed strictly on match ID + boolean active flag
+    const hasActiveRenderOrUpload = Boolean(
+        currentMatch.renders?.some(
+            r => r.status === 'rendering' || r.status === 'pending' || r.youtube_upload?.status === 'uploading'
+        )
     );
     useEffect(() => {
-        if (!hasActiveRender) return;
+        if (!hasActiveRenderOrUpload) return;
 
         const targetMatchId = currentMatch.id;
         const interval = setInterval(async () => {
@@ -271,7 +276,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         }, 2500);
 
         return () => clearInterval(interval);
-    }, [currentMatch.id, hasActiveRender, onMatchUpdated]);
+    }, [currentMatch.id, hasActiveRenderOrUpload, onMatchUpdated]);
 
     // Debounced, sequenced autosave with in-flight flush tracking & per-match isolation
     const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');
@@ -387,6 +392,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             setActivePreviewRenderId(null);
             setPendingStartTime(null);
             setSaveStatus('idle');
+            setYoutubeModalRender(null);
         }
     }, [currentMatch.id, flushPendingSave]);
 
@@ -474,7 +480,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
     // Attach shortcuts hook
     useKeyboardShortcuts({
-        isActive: true,
+        isActive: !youtubeModalRender,
         currentMatch,
         videoRef,
         pendingStartTime,
@@ -593,6 +599,30 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         }
     };
 
+    const handleCancelYouTubeUpload = async (renderId: string) => {
+        const targetMatchId = currentMatch.id;
+        try {
+            await cancelYouTubeUpload(targetMatchId, renderId);
+            const renders = await fetchMatchRenders(targetMatchId);
+            onMatchUpdated(prev => (prev.id !== targetMatchId ? prev : {
+                ...prev,
+                renders
+            }), targetMatchId);
+        } catch (err: any) {
+            alert(err.message || 'Failed to cancel YouTube upload.');
+        }
+    };
+
+    const handleYouTubeUploadStarted = useCallback((updatedJob: RenderJob) => {
+        const targetMatchId = currentMatch.id;
+        onMatchUpdated(prev => {
+            if (prev.id !== targetMatchId) return prev;
+            const existing = prev.renders || [];
+            const nextRenders = existing.map(r => (r.id === updatedJob.id ? { ...r, ...updatedJob } : r));
+            return { ...prev, renders: nextRenders };
+        }, targetMatchId);
+    }, [currentMatch.id, onMatchUpdated]);
+
     const handlePreviewRender = (videoUrl: string) => {
         const matched = currentMatch.renders?.find(r => r.video_url === videoUrl);
         setActivePreviewRenderId(matched?.id || null);
@@ -656,6 +686,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                         onPreviewRender={handlePreviewRender}
                         onDeleteRender={handleDeleteRender}
                         onCancelRender={handleCancelRender}
+                        onOpenYouTubeUpload={(render) => setYoutubeModalRender(render)}
+                        onCancelYouTubeUpload={handleCancelYouTubeUpload}
                         activePreviewUrl={activePreviewUrl}
                         onResetToOriginalVideo={handleResetToOriginalVideo}
                     />
@@ -702,6 +734,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     />
                 </div>
             </div>
+
+            <YouTubeUploadModal
+                isOpen={Boolean(youtubeModalRender)}
+                match={currentMatch}
+                renderJob={youtubeModalRender}
+                onClose={() => setYoutubeModalRender(null)}
+                onUploadStarted={handleYouTubeUploadStarted}
+            />
         </div>
     );
 };
