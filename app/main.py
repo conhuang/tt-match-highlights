@@ -132,6 +132,20 @@ app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 from fastapi.responses import HTMLResponse, FileResponse
 
+@app.get("/privacy", response_class=HTMLResponse)
+def serve_privacy_policy():
+    """Serves the public Privacy Policy page required for Google OAuth and YouTube API verification."""
+    from app.legal_pages import render_privacy_policy_html
+    return HTMLResponse(content=render_privacy_policy_html())
+
+
+@app.get("/terms", response_class=HTMLResponse)
+def serve_terms_of_service():
+    """Serves the public Terms of Service page required for Google OAuth and YouTube API verification."""
+    from app.legal_pages import render_terms_of_service_html
+    return HTMLResponse(content=render_terms_of_service_html())
+
+
 @app.get("/")
 @app.get("/login")
 @app.get("/matches")
