@@ -44,7 +44,7 @@ export function App() {
 
         if (needsAuth) {
             saveRedirectIfDeepLink(path);
-            if (path !== '/login') navigateTo('/login');
+            if (path !== '/' && path !== '/login') navigateTo('/');
             return;
         }
 
@@ -117,7 +117,9 @@ export function App() {
             console.error('Failed to load matches:', err);
             saveRedirectIfDeepLink(initialPath);
             setNeedsAuth(true);
-            navigateTo('/login');
+            if (initialPath !== '/' && initialPath !== '/login') {
+                navigateTo('/');
+            }
         } finally {
             setLoading(false);
         }

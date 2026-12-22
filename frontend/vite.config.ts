@@ -25,6 +25,14 @@ export default defineConfig(({ command, mode }) => {
           target: backendTarget,
           changeOrigin: true,
         },
+        '/privacy': {
+          target: backendTarget,
+          changeOrigin: true,
+        },
+        '/terms': {
+          target: backendTarget,
+          changeOrigin: true,
+        },
       },
     },
   }
