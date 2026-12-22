@@ -14,6 +14,7 @@ from tt_video_editor.color_utils import (
     build_h264_color_bsf,
     build_hdr_to_sdr_filter,
     parse_stream_color_metadata,
+    resolve_output_color_metadata,
 )
 
 logger = logging.getLogger(__name__)
@@ -347,6 +348,12 @@ def generate_preview(
 
         probe_info = _probe_preview_stream_info(video_path)
         audio_map = probe_info.get("audio_map")
+        out_primaries, out_trc, out_space = resolve_output_color_metadata(
+            probe_info["color_primaries"],
+            probe_info["color_trc"],
+            probe_info["color_space"],
+            is_hdr=probe_info["is_hdr"],
+        )
 
         if probe_info["is_hdr"]:
             vf = build_hdr_to_sdr_filter(
@@ -359,7 +366,7 @@ def generate_preview(
         else:
             vf = f"scale=-2:min({target_height}\\,ih):out_range=tv,format=yuv420p"
 
-        bsf_opt = build_h264_color_bsf("bt709", "bt709", "bt709", full_range=False)
+        bsf_opt = build_h264_color_bsf(out_primaries, out_trc, out_space, full_range=False)
         http_opts = [
             "-reconnect", "1",
             "-reconnect_streamed", "1",
@@ -385,9 +392,9 @@ def generate_preview(
             "-pix_fmt", "yuv420p",
             "-threads", threads,
             "-bsf:v", bsf_opt,
-            "-color_primaries", "bt709",
-            "-color_trc", "bt709",
-            "-colorspace", "bt709",
+            "-color_primaries", out_primaries,
+            "-color_trc", out_trc,
+            "-colorspace", out_space,
             "-color_range", "tv",
         ])
 

@@ -176,6 +176,11 @@ def get_scale_color_matrix(color_space: Optional[str]) -> str:
     return SCALE_MATRIX_MAP.get(cs_key, "bt709")
 
 
+HDR_SDR_TARGET_PRIMARIES = "bt709"
+HDR_SDR_TARGET_TRANSFER = "iec61966-2-1"  # sRGB (NCLC 13): avoids macOS 1-1-1 gamma 1.96 lift
+HDR_SDR_TARGET_SPACE = "bt709"
+
+
 def resolve_output_color_metadata(
     color_primaries: Optional[str],
     color_trc: Optional[str],
@@ -184,11 +189,12 @@ def resolve_output_color_metadata(
 ) -> Tuple[str, str, str]:
     """
     Returns target output (color_primaries, color_trc, color_space).
-    HDR and BT.2020 wide-gamut sources are normalized to universal BT.709 SDR so clips,
-    scoreboard overlays, game cards, and previews share identical playback color space.
+    HDR and BT.2020 wide-gamut sources are normalized to BT.709 primaries/matrix with
+    sRGB transfer (iec61966-2-1 / NCLC 1-13-1) so clips, scoreboard overlays, game cards,
+    and previews avoid macOS ColorSync's 1-1-1 gamma 1.96 lift and match across platforms.
     """
     if is_hdr:
-        return "bt709", "bt709", "bt709"
+        return HDR_SDR_TARGET_PRIMARIES, HDR_SDR_TARGET_TRANSFER, HDR_SDR_TARGET_SPACE
     out_cp = normalize_color_tag(color_primaries) or "bt709"
     out_ct = normalize_color_tag(color_trc) or "bt709"
     out_cs = normalize_color_tag(color_space) or "bt709"
@@ -221,11 +227,11 @@ def build_hdr_to_sdr_filter(
 ) -> str:
     """
     Constructs an FFmpeg filter chain converting HDR (HLG / PQ) or BT.2020 wide-gamut
-    footage cleanly to BT.709 SDR limited-range (TV) yuv420p with SAR 1:1.
+    footage cleanly to BT.709 / sRGB (iec61966-2-1) limited-range (TV) yuv420p with SAR 1:1.
 
     Only applies Hable HDR tone-mapping when source_color_trc is a true HDR transfer
     (arib-std-b67 / smpte2084). Non-HDR wide-gamut streams (e.g. BT.2020 SDR) are
-    gamut-mapped directly to BT.709 without darkening SDR luminance via tonemap.
+    gamut-mapped directly to BT.709/sRGB without darkening SDR luminance via tonemap.
     """
     src_cp = normalize_color_tag(source_color_primaries)
     src_ct = normalize_color_tag(source_color_trc)
@@ -243,7 +249,7 @@ def build_hdr_to_sdr_filter(
     if not has_hdr_transfer:
         return (
             f"{setparams},"
-            f"zscale={size_prefix}p=bt709:t=bt709:m=bt709:r=tv,"
+            f"zscale={size_prefix}p={HDR_SDR_TARGET_PRIMARIES}:t={HDR_SDR_TARGET_TRANSFER}:m={HDR_SDR_TARGET_SPACE}:r=tv,"
             f"format=yuv420p,setsar=1"
         )
 
@@ -251,9 +257,9 @@ def build_hdr_to_sdr_filter(
         f"{setparams},"
         f"zscale={size_prefix}t=linear:npl=100,"
         f"format=gbrpf32le,"
-        f"zscale=p=bt709,"
+        f"zscale=p={HDR_SDR_TARGET_PRIMARIES},"
         f"tonemap=tonemap=hable:desat=0,"
-        f"zscale=t=bt709:m=bt709:r=tv,"
+        f"zscale=t={HDR_SDR_TARGET_TRANSFER}:m={HDR_SDR_TARGET_SPACE}:r=tv,"
         f"format=yuv420p,setsar=1"
     )
 
