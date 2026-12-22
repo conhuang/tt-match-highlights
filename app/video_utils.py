@@ -1,9 +1,20 @@
 import os
+import sys
 import subprocess
 import json
 import logging
 import threading
 from typing import Dict, Any, Tuple, Optional, Callable
+
+src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+if src_dir not in sys.path:
+    sys.path.insert(0, src_dir)
+
+from tt_video_editor.color_utils import (
+    build_h264_color_bsf,
+    build_hdr_to_sdr_filter,
+    parse_stream_color_metadata,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +73,7 @@ def extract_video_metadata(video_path: str) -> Dict[str, Any]:
             "-of", "json",
             video_path
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
         data = json.loads(result.stdout)
         
         if "streams" not in data or not data["streams"]:
@@ -96,52 +107,164 @@ def extract_video_metadata(video_path: str) -> Dict[str, Any]:
 def generate_frame_thumbnail(video_path: str, output_path: str, timestamp: float = 0.0) -> bool:
     """
     Extracts a JPEG frame snapshot at the specified timestamp using FFmpeg.
+    Supports both local file paths and HTTP/HTTPS URLs (using fast range seeking).
     """
-    if not os.path.exists(video_path):
+    is_url = video_path.startswith(("http://", "https://"))
+    if not is_url and not os.path.exists(video_path):
         return False
         
     try:
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        out_dir = os.path.dirname(output_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
         cmd = [
             "ffmpeg",
             "-y",
             "-ss", str(timestamp),
+        ]
+        if is_url:
+            cmd.extend([
+                "-reconnect", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5",
+            ])
+        cmd.extend([
             "-i", video_path,
             "-vframes", "1",
             "-q:v", "2",
-            output_path
-        ]
-        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            output_path,
+        ])
+        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
         return result.returncode == 0 and os.path.exists(output_path)
+    except subprocess.TimeoutExpired:
+        logger.warning(f"Thumbnail generation timed out after 30s at {timestamp}s for {video_path}")
+        _cleanup_partial_output(output_path)
+        return False
     except Exception as e:
         logger.error(f"Thumbnail generation error at {timestamp}s: {e}")
         return False
 
 
+_UNSUPPORTED_AUDIO_CODECS = {"apac", "none", "unknown"}
+
+
+def select_safe_audio_map(streams: list) -> Optional[str]:
+    """
+    Given ffprobe stream dicts, selects the first decodable audio track as '0:a:<idx>?'.
+    Skips unsupported codecs such as Apple Spatial Audio ('apac') or unrecognized streams.
+    Returns '0:a:0?' when no audio stream metadata is present (safe optional fallback),
+    or None if audio tracks exist but every track is unsupported.
+    """
+    audio_streams = [s for s in (streams or []) if s.get("codec_type") == "audio"]
+    if not audio_streams:
+        return "0:a:0?"
+
+    for idx, s in enumerate(audio_streams):
+        codec_name = (s.get("codec_name") or "").strip().lower()
+        codec_tag = (s.get("codec_tag_string") or "").strip().lower()
+        if (
+            codec_name
+            and codec_name not in _UNSUPPORTED_AUDIO_CODECS
+            and codec_tag not in _UNSUPPORTED_AUDIO_CODECS
+        ):
+            return f"0:a:{idx}?"
+    return None
+
+
+def _get_preview_ffmpeg_preset() -> str:
+    """Returns FFmpeg x264 preset for preview transcoding (defaults to superfast for t4g.small)."""
+    allowed = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"}
+    raw = (os.getenv("PREVIEW_FFMPEG_PRESET", "superfast") or "superfast").strip().lower()
+    return raw if raw in allowed else "superfast"
+
+
+def probe_media_streams(video_path: str) -> Dict[str, Any]:
+    """
+    Uses a single ffprobe call to inspect video codec, HDR/color metadata, and choose
+    a safe audio stream mapping. Skips unsupported audio tracks such as Apple Spatial
+    Audio ('apac') when a standard decodable track (e.g. AAC/mp4a) is present.
+    """
+    result_info: Dict[str, Any] = {
+        "video_codec": None,
+        "audio_map": "0:a:0?",
+        "has_audio": False,
+        "color_space": "bt709",
+        "color_trc": "bt709",
+        "color_primaries": "bt709",
+        "is_hdr": False,
+    }
+    is_url = video_path.startswith("http://") or video_path.startswith("https://")
+    if not is_url and not os.path.exists(video_path):
+        return result_info
+
+    try:
+        cmd = [
+            "ffprobe",
+            "-v", "error",
+            "-show_streams",
+            "-of", "json",
+            video_path
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        data = json.loads(res.stdout)
+        streams = data.get("streams") or []
+
+        video_found = False
+        has_audio = False
+        for s in streams:
+            ctype = s.get("codec_type")
+            if not video_found and (ctype == "video" or ctype is None):
+                video_found = True
+                if s.get("codec_name"):
+                    result_info["video_codec"] = (s.get("codec_name") or "").lower()
+                result_info.update(parse_stream_color_metadata(s))
+            elif ctype == "audio":
+                has_audio = True
+
+        result_info["has_audio"] = has_audio
+        if has_audio:
+            result_info["audio_map"] = select_safe_audio_map(streams)
+    except Exception as e:
+        logger.warning(f"ffprobe stream inspection failed for {video_path}: {e}")
+
+    return result_info
+
+
 def optimize_video_for_faststart(video_path: str, output_path: Optional[str] = None) -> bool:
     """
     Runs FFmpeg with -movflags +faststart -c copy to relocate the moov atom header
-    to the beginning of the file for instant HTML5 web streaming.
+    to the beginning of the file for instant HTML5 web streaming while preserving
+    the original codec and color metadata (including HEVC / HDR / Dolby Vision uploads)
+    and explicitly mapping video + compatible audio to avoid failing on Apple Spatial
+    Audio (apac) or timed metadata (mebx) tracks.
     """
     if not os.path.exists(video_path):
         return False
 
     from app.job_queue import run_throttled_subprocess
 
-    temp_output = output_path or f"{video_path}.faststart.mp4"
+    ext = os.path.splitext(video_path)[1].lower()
+    out_ext = ext if ext in (".mp4", ".mov") else ".mp4"
+    temp_output = output_path or f"{video_path}.faststart{out_ext}"
+
+    stream_info = probe_media_streams(video_path)
+    audio_map = stream_info.get("audio_map")
+
     try:
         cmd = [
             "ffmpeg",
             "-y",
             "-i", video_path,
+            "-map", "0:v:0",
+        ]
+        if audio_map:
+            cmd.extend(["-map", audio_map])
+
+        cmd.extend([
             "-c", "copy",
-            "-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
-            "-color_primaries", "bt709",
-            "-color_trc", "bt709",
-            "-colorspace", "bt709",
             "-movflags", "+faststart",
             temp_output
-        ]
+        ])
         result = run_throttled_subprocess(cmd, capture_output=True, text=True)
         if result.returncode == 0 and os.path.exists(temp_output) and os.path.getsize(temp_output) > 0:
             if output_path is None:
@@ -166,6 +289,11 @@ def optimize_video_for_faststart(video_path: str, output_path: Optional[str] = N
         return False
 
 
+def _probe_preview_stream_info(video_path: str) -> Dict[str, Any]:
+    """Probes source color/HDR metadata and safe audio stream mapping for preview transcoding."""
+    return probe_media_streams(video_path)
+
+
 def generate_preview(
     video_path: str,
     output_path: str,
@@ -174,8 +302,9 @@ def generate_preview(
     active_process_hook: Optional[Callable[[Optional[subprocess.Popen]], None]] = None,
 ) -> bool:
     r"""
-    Downscales a video to target_height (-vf scale=-2:min(target_height\,ih)) using fast encoding
-    with +faststart for smooth HTML5 web playback.
+    Downscales a video to target_height using 8-bit yuv420p H.264 with +faststart
+    for universal HTML5 web playback, tone-mapping HDR / BT.2020 sources to BT.709 SDR
+    and explicitly mapping compatible audio streams (skipping Apple Spatial Audio 'apac').
     """
     is_url = video_path.startswith("http://") or video_path.startswith("https://")
     if not is_url and not os.path.exists(video_path):
@@ -186,6 +315,7 @@ def generate_preview(
         return False
 
     threads = _get_preview_ffmpeg_threads()
+    preset = _get_preview_ffmpeg_preset()
     proc: Optional[subprocess.Popen] = None
     stderr_thread: Optional[threading.Thread] = None
     stderr_chunks = []
@@ -214,25 +344,62 @@ def generate_preview(
         out_dir = os.path.dirname(output_path)
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
+
+        probe_info = _probe_preview_stream_info(video_path)
+        audio_map = probe_info.get("audio_map")
+
+        if probe_info["is_hdr"]:
+            vf = build_hdr_to_sdr_filter(
+                width=-2,
+                height=f"'min({target_height},ih)'",
+                source_color_primaries=probe_info["color_primaries"],
+                source_color_trc=probe_info["color_trc"],
+                source_color_space=probe_info["color_space"],
+            )
+        else:
+            vf = f"scale=-2:min({target_height}\\,ih):out_range=tv,format=yuv420p"
+
+        bsf_opt = build_h264_color_bsf("bt709", "bt709", "bt709", full_range=False)
+        http_opts = [
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+            "-multiple_requests", "1",
+        ] if is_url else []
         cmd = [
             "ffmpeg",
             "-y",
+        ] + http_opts + [
             "-i", video_path,
-            "-vf", f"scale=-2:min({target_height}\\,ih)",
+            "-map", "0:v:0",
+        ]
+        if audio_map:
+            cmd.extend(["-map", audio_map])
+
+        cmd.extend([
+            "-vf", vf,
             "-c:v", "libx264",
-            "-preset", "veryfast",
+            "-profile:v", "high",
+            "-preset", preset,
             "-crf", "22",
             "-pix_fmt", "yuv420p",
             "-threads", threads,
-            "-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
+            "-bsf:v", bsf_opt,
             "-color_primaries", "bt709",
             "-color_trc", "bt709",
             "-colorspace", "bt709",
-            "-c:a", "aac",
-            "-b:a", "128k",
+            "-color_range", "tv",
+        ])
+
+        if audio_map:
+            cmd.extend(["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000"])
+        else:
+            cmd.append("-an")
+
+        cmd.extend([
             "-movflags", "+faststart",
             output_path
-        ]
+        ])
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,

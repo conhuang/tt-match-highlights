@@ -302,8 +302,19 @@ class S3StorageProvider(StorageProvider):
 
     def upload_file(self, local_path: str, remote_name: str) -> bool:
         from botocore.exceptions import ClientError
+        ext = os.path.splitext(remote_name)[1].lower()
+        content_types = {
+            ".mp4": "video/mp4",
+            ".mov": "video/quicktime",
+            ".mkv": "video/x-matroska",
+            ".avi": "video/x-msvideo",
+        }
+        extra_args = {"ContentType": content_types[ext]} if ext in content_types else None
         try:
-            self.s3_client.upload_file(local_path, self.bucket_name, remote_name)
+            if extra_args:
+                self.s3_client.upload_file(local_path, self.bucket_name, remote_name, ExtraArgs=extra_args)
+            else:
+                self.s3_client.upload_file(local_path, self.bucket_name, remote_name)
             self.invalidate_url_cache(remote_name)
             return True
         except ClientError:

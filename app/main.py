@@ -1,4 +1,5 @@
 import os
+import json
 import logging
 import tempfile
 import threading
@@ -10,13 +11,27 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from typing import List, Optional
 
-from app.models import Match, MatchCreate, MatchUpdate, RenderCreate, RenderJob, RenderOptions
+from app.models import Match, MatchCreate, MatchUpdate, RenderCreate, RenderJob, RenderOptions, YouTubeUploadRequest
 from app.database import get_db_repository
 from app.storage import get_storage_provider
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Table Tennis Highlights API")
+
+ALLOWED_VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".avi")
+
+
+def _validate_video_extension(filename: str) -> str:
+    """Normalizes and validates a video filename extension against the allowed formats."""
+    ext = os.path.splitext(filename)[1].lower() or ".mp4"
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported video format. Please upload MP4, MOV, MKV, or AVI."
+        )
+    return ext
+
 
 # Initialize database repository and storage provider
 db = get_db_repository()
@@ -56,11 +71,19 @@ def cleanup_interrupted_renders_on_startup():
             renders = m_dict.get("renders") or []
             updated = False
             for r in renders:
-                if isinstance(r, dict) and r.get("status") in ("rendering", "pending"):
+                if not isinstance(r, dict):
+                    continue
+                if r.get("status") in ("rendering", "pending"):
                     r["status"] = "failed"
                     r["stage"] = "Cancelled"
                     r["progress"] = 0
                     r["error"] = "Render interrupted by server restart. Please retry."
+                    updated = True
+                yt = r.get("youtube_upload")
+                if isinstance(yt, dict) and yt.get("status") == "uploading":
+                    yt["status"] = "failed"
+                    yt["stage"] = "Interrupted"
+                    yt["error"] = "YouTube upload interrupted by server restart. Please retry."
                     updated = True
             if updated:
                 db.update_match_fields(m_dict["id"], {"renders": renders})
@@ -109,6 +132,20 @@ app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 from fastapi.responses import HTMLResponse, FileResponse
 
+@app.get("/privacy", response_class=HTMLResponse)
+def serve_privacy_policy():
+    """Serves the public Privacy Policy page required for Google OAuth and YouTube API verification."""
+    from app.legal_pages import render_privacy_policy_html
+    return HTMLResponse(content=render_privacy_policy_html())
+
+
+@app.get("/terms", response_class=HTMLResponse)
+def serve_terms_of_service():
+    """Serves the public Terms of Service page required for Google OAuth and YouTube API verification."""
+    from app.legal_pages import render_terms_of_service_html
+    return HTMLResponse(content=render_terms_of_service_html())
+
+
 @app.get("/")
 @app.get("/login")
 @app.get("/matches")
@@ -121,7 +158,7 @@ def serve_spa_frontend(match_id: Optional[str] = None):
             html = f.read()
         google_client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip().strip('"').strip("'")
         if google_client_id:
-            script_tag = f"<script>window.GOOGLE_CLIENT_ID = '{google_client_id}';</script>"
+            script_tag = f"<script>window.GOOGLE_CLIENT_ID = {json.dumps(google_client_id)};</script>"
             html = html.replace("<head>", f"<head>{script_tag}")
         return HTMLResponse(content=html)
     return {"message": "Hello World from FastAPI Backend!"}
@@ -157,13 +194,16 @@ def verify_auth(current_user: dict = Depends(get_current_user)):
 
 @app.get("/api/auth/config")
 def get_auth_config():
-    """Returns public authentication configuration (Google Client ID and whether beta whitelist auth is active)."""
+    """Returns public authentication configuration (Google Client ID, beta whitelist status, and YouTube upload config)."""
     from app.auth import get_allowed_emails
     google_client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip().strip('"').strip("'")
+    google_client_secret = os.getenv("GOOGLE_CLIENT_SECRET", "").strip().strip('"').strip("'")
     disable_auth = os.getenv("DISABLE_AUTH", "false").lower() in ("true", "1", "yes")
     return {
         "google_client_id": google_client_id,
-        "auth_enabled": bool(get_allowed_emails()) and not disable_auth
+        "auth_enabled": bool(get_allowed_emails()) and not disable_auth,
+        "youtube_upload_enabled": bool(google_client_id),
+        "youtube_auth_mode": "code" if (google_client_id and google_client_secret) else "token",
     }
 
 
@@ -427,27 +467,35 @@ def get_render_job_status(match_id: str, render_id: str, current_user: dict = De
 @app.delete("/api/matches/{match_id}/renders/{render_id}")
 def delete_render_job(match_id: str, render_id: str, current_user: dict = Depends(get_current_user)):
     """Deletes a specific render job and its output video file from storage."""
+    from app.render_adapter import renders_update_lock
+    from app.youtube_uploader import cancel_youtube_upload
+
     record = db.get_match(match_id)
     if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Match with ID {match_id} not found.")
 
     match = Match.model_validate(record)
     _verify_match_owner(match, current_user)
-    target_job = None
-    remaining_renders = []
-    for r in match.renders:
-        if r.id == render_id:
-            target_job = r
-        else:
-            remaining_renders.append(r)
 
+    target_job = next((r for r in match.renders if r.id == render_id), None)
     if not target_job:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"RenderJob {render_id} not found.")
+
+    # Cancel any in-flight YouTube upload for this render before deleting storage/DB record
+    if target_job.youtube_upload and target_job.youtube_upload.status == "uploading":
+        cancel_youtube_upload(match_id, render_id, db)
+
+    with renders_update_lock:
+        fresh_record = db.get_match(match_id)
+        if not fresh_record:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Match with ID {match_id} not found.")
+        fresh_match = Match.model_validate(fresh_record)
+        remaining_renders = [r for r in fresh_match.renders if r.id != render_id]
+        db.update_match_fields(match_id, {"renders": [r.model_dump() for r in remaining_renders]})
 
     if target_job.filename:
         storage.delete_file(f"renders/{target_job.filename}")
 
-    db.update_match_fields(match_id, {"renders": [r.model_dump() for r in remaining_renders]})
     return {"status": "success", "message": f"RenderJob {render_id} deleted."}
 
 
@@ -464,6 +512,173 @@ def cancel_render_job_endpoint(match_id: str, render_id: str, current_user: dict
     from app.render_adapter import cancel_render_job
     cancel_render_job(match_id, render_id, db)
     return {"status": "cancelling", "message": f"RenderJob {render_id} cancelled."}
+
+
+@app.post("/api/matches/{match_id}/renders/{render_id}/youtube", status_code=status.HTTP_202_ACCEPTED)
+def upload_render_to_youtube(
+    match_id: str,
+    render_id: str,
+    upload_req: YouTubeUploadRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Initiates a stateless server-to-YouTube resumable upload for a completed render.
+    Exchanges the user's one-time Google OAuth code (or uses a short-lived GIS access token),
+    opens a YouTube resumable session synchronously to surface auth/quota errors immediately,
+    and streams the video bytes from storage to YouTube in the background without storing tokens.
+    """
+    from app.youtube_uploader import (
+        YouTubeUploadError,
+        exchange_google_auth_code,
+        execute_youtube_upload,
+        initiate_resumable_upload,
+        release_youtube_upload_reservation,
+        try_reserve_youtube_upload,
+        update_youtube_upload_status,
+    )
+
+    record = db.get_match(match_id)
+    if not record:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Match with ID {match_id} not found.")
+
+    match = Match.model_validate(record)
+    _verify_match_owner(match, current_user)
+
+    target_job = next((r for r in match.renders if r.id == render_id), None)
+    if not target_job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"RenderJob {render_id} not found.")
+
+    if target_job.status != "completed" or not target_job.filename:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only completed rendered videos can be uploaded to YouTube.",
+        )
+
+    auth_code = (upload_req.auth_code or "").strip()
+    access_token = (upload_req.access_token or "").strip()
+    if not auth_code and not access_token:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Google YouTube authorization is required (missing auth_code or access_token).",
+        )
+
+    if target_job.youtube_upload and target_job.youtube_upload.status == "uploading":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A YouTube upload is already in progress for this rendered video.",
+        )
+
+    if not try_reserve_youtube_upload(render_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A YouTube upload is already in progress for this rendered video.",
+        )
+
+    remote_key = f"renders/{target_job.filename}"
+    content_type = "video/mp4"
+    try:
+        total_size = storage.get_object_size(remote_key)
+        if not total_size or total_size <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Rendered video file is missing from storage.",
+            )
+
+        if auth_code:
+            resolved_token = exchange_google_auth_code(auth_code)
+        else:
+            resolved_token = access_token
+
+        upload_url = initiate_resumable_upload(
+            access_token=resolved_token,
+            title=upload_req.title,
+            description=upload_req.description,
+            privacy_status=upload_req.privacy_status,
+            total_size=total_size,
+            tags=upload_req.tags,
+            content_type=content_type,
+        )
+
+        now_iso = datetime.utcnow().isoformat() + "Z"
+        updated_info = update_youtube_upload_status(
+            match_id,
+            render_id,
+            db,
+            status="uploading",
+            progress=0,
+            stage="Starting upload to YouTube...",
+            title=upload_req.title.strip(),
+            privacy_status=upload_req.privacy_status,
+            video_id=None,
+            video_url=None,
+            studio_url=None,
+            error=None,
+            started_at=now_iso,
+            completed_at=None,
+        )
+        if updated_info is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"RenderJob {render_id} not found.",
+            )
+    except YouTubeUploadError as exc:
+        release_youtube_upload_reservation(render_id)
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except HTTPException:
+        release_youtube_upload_reservation(render_id)
+        raise
+    except Exception as exc:
+        release_youtube_upload_reservation(render_id)
+        logger.error(f"Unexpected error initializing YouTube upload for {match_id}/{render_id}: {exc}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to initialize YouTube upload session.",
+        )
+
+    background_tasks.add_task(
+        execute_youtube_upload,
+        match_id,
+        render_id,
+        remote_key,
+        upload_url,
+        total_size,
+        db,
+        storage,
+        content_type=content_type,
+    )
+
+    job_dict = target_job.model_dump()
+    job_dict["youtube_upload"] = updated_info.model_dump()
+    if target_job.filename:
+        job_dict["video_url"] = storage.get_download_url(remote_key)
+    return job_dict
+
+
+@app.post("/api/matches/{match_id}/renders/{render_id}/youtube/cancel")
+def cancel_youtube_upload_endpoint(
+    match_id: str,
+    render_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Cancels an active YouTube upload for a specific render job."""
+    from app.youtube_uploader import cancel_youtube_upload
+
+    record = db.get_match(match_id)
+    if not record:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Match with ID {match_id} not found.")
+
+    match = Match.model_validate(record)
+    _verify_match_owner(match, current_user)
+
+    target_job = next((r for r in match.renders if r.id == render_id), None)
+    if not target_job:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"RenderJob {render_id} not found.")
+
+    cancelled = cancel_youtube_upload(match_id, render_id, db)
+    if not cancelled:
+        return {"status": "noop", "message": f"No active YouTube upload in progress for RenderJob {render_id}."}
+    return {"status": "cancelled", "message": f"YouTube upload for RenderJob {render_id} cancelled."}
 
 def _apply_match_update(
     match_id: str,
@@ -579,12 +794,7 @@ def initialize_multipart(match_id: str, init_data: MultipartInit, current_user: 
     match = Match.model_validate(record)
     _verify_match_owner(match, current_user)
         
-    ext = os.path.splitext(init_data.filename)[1].lower() or ".mp4"
-    if ext not in [".mp4", ".mov", ".mkv", ".avi"]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unsupported video format. Please upload MP4, MOV, MKV, or AVI."
-        )
+    ext = _validate_video_extension(init_data.filename)
         
     user_prefix = _get_user_storage_prefix(match)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
@@ -806,6 +1016,7 @@ def _run_match_previews(match_id: str, local_file_hint: Optional[str] = None) ->
 
             # Generate 720p if missing and source is > 720
             new_720_filename = None
+            generated_720 = False
             if not has_720 and src_height > 720:
                 if run_cancel_event.is_set() or has_active_renders():
                     logger.info(f"Preempted preview generation for {match_id} before 720p: render job active.")
@@ -822,9 +1033,12 @@ def _run_match_previews(match_id: str, local_file_hint: Optional[str] = None) ->
                     return "preempted"
                 if generated_720:
                     new_720_filename = f"{user_prefix}/{match_id}_720p.mp4"
-                    storage.upload_file(preview_720_local, f"previews/{new_720_filename}")
-                    db.update_match_previews(match_id, preview_720=new_720_filename)
-                    has_720 = True
+                    if storage.upload_file(preview_720_local, f"previews/{new_720_filename}"):
+                        db.update_match_previews(match_id, preview_720=new_720_filename)
+                        has_720 = True
+                    else:
+                        logger.warning(f"Failed to upload 720p preview for match {match_id}; skipping DB update.")
+                        new_720_filename = None
 
             # Generate 480p if missing
             new_480_filename = None
@@ -832,7 +1046,18 @@ def _run_match_previews(match_id: str, local_file_hint: Optional[str] = None) ->
                 if run_cancel_event.is_set() or has_active_renders():
                     logger.info(f"Preempted preview generation for {match_id} before 480p: render job active.")
                     return "preempted"
-                input_for_480 = preview_720_local if (has_720 and os.path.exists(preview_720_local)) else video_input
+                if generated_720 and os.path.exists(preview_720_local):
+                    input_for_480 = preview_720_local
+                elif not (local_file_hint and os.path.exists(local_file_hint)) and (
+                    isinstance(storage, S3StorageProvider) or os.getenv("STORAGE_TYPE") == "s3"
+                ) and not generated_720 and not has_720 and src_height > 720:
+                    # 720p transcode failed after potentially spending significant time; invalidate cache & refresh S3 URL
+                    invalidate = getattr(storage, "invalidate_url_cache", None)
+                    if callable(invalidate):
+                        invalidate(remote_video)
+                    input_for_480 = storage.get_download_url(remote_video, expiration=7200) or video_input
+                else:
+                    input_for_480 = video_input
                 generated_480 = generate_preview(
                     input_for_480,
                     preview_480_local,
@@ -845,9 +1070,12 @@ def _run_match_previews(match_id: str, local_file_hint: Optional[str] = None) ->
                     return "preempted"
                 if generated_480:
                     new_480_filename = f"{user_prefix}/{match_id}_480p.mp4"
-                    storage.upload_file(preview_480_local, f"previews/{new_480_filename}")
-                    db.update_match_previews(match_id, preview_480=new_480_filename)
-                    has_480 = True
+                    if storage.upload_file(preview_480_local, f"previews/{new_480_filename}"):
+                        db.update_match_previews(match_id, preview_480=new_480_filename)
+                        has_480 = True
+                    else:
+                        logger.warning(f"Failed to upload 480p preview for match {match_id}; skipping DB update.")
+                        new_480_filename = None
 
             if new_720_filename or new_480_filename:
                 logger.info(f"Generated previews for match {match_id}: 720p={new_720_filename}, 480p={new_480_filename}")
@@ -899,29 +1127,45 @@ register_render_lifecycle_hooks(
 
 
 def process_post_upload_tasks(match_id: str, remote_path: str, local_file_path: str):
-    """Background task to run FastStart optimization and extract video metadata asynchronously."""
+    """
+    Background task to extract video metadata, run FastStart optimization (in local mode
+    or when ENABLE_S3_FASTSTART=true), and generate browser-playable previews asynchronously.
+    Skipping raw S3 downloads by default protects small instances (e.g. t4g.small) from
+    multi-GB disk spikes since editing uses FastStart MP4 previews and renders stream from S3.
+    """
     from app.storage import S3StorageProvider
     from app.video_utils import extract_video_metadata, optimize_video_for_faststart
     from app.job_queue import post_upload_semaphore
 
     is_s3 = isinstance(storage, S3StorageProvider) or os.getenv("STORAGE_TYPE") == "s3"
+    enable_s3_faststart = os.getenv("ENABLE_S3_FASTSTART", "false").strip().lower() in ("true", "1", "yes")
     downloaded_s3_file = False
 
     with post_upload_semaphore:
         try:
+            probe_target = None
+            preview_hint = None
+
             if is_s3:
-                parent_dir = os.path.dirname(local_file_path)
-                if parent_dir:
-                    os.makedirs(parent_dir, exist_ok=True)
-                downloaded_s3_file = True
-                if storage.download_file(remote_path, local_file_path):
-                    if optimize_video_for_faststart(local_file_path):
-                        storage.upload_file(local_file_path, remote_path)
+                if enable_s3_faststart:
+                    parent_dir = os.path.dirname(local_file_path)
+                    if parent_dir:
+                        os.makedirs(parent_dir, exist_ok=True)
+                    downloaded_s3_file = True
+                    if storage.download_file(remote_path, local_file_path):
+                        if optimize_video_for_faststart(local_file_path):
+                            storage.upload_file(local_file_path, remote_path)
+                        probe_target = local_file_path
+                        preview_hint = local_file_path
+                else:
+                    probe_target = storage.get_download_url(remote_path, expiration=3600)
             elif os.path.exists(local_file_path):
                 optimize_video_for_faststart(local_file_path)
+                probe_target = local_file_path
+                preview_hint = local_file_path
 
-            if os.path.exists(local_file_path):
-                meta = extract_video_metadata(local_file_path)
+            if probe_target:
+                meta = extract_video_metadata(probe_target)
                 if meta and any(meta.get(k) is not None for k in ("fps", "duration", "width", "height")):
                     db.update_match_metadata(
                         match_id,
@@ -931,13 +1175,17 @@ def process_post_upload_tasks(match_id: str, remote_path: str, local_file_path: 
                         height=meta.get("height"),
                     )
 
-            # Ensure 720p and 480p previews are generated synchronously before S3 temp cleanup
-            ensure_match_previews(match_id, local_file_hint=local_file_path)
+            # Ensure 720p and 480p previews are generated before any S3 temp cleanup
+            ensure_match_previews(match_id, local_file_hint=preview_hint)
         except Exception as e:
             logger.error(f"Background post-processing failed for match {match_id}: {e}")
         finally:
             if is_s3 and downloaded_s3_file:
-                for temp_path in (local_file_path, f"{local_file_path}.faststart.mp4"):
+                for temp_path in (
+                    local_file_path,
+                    f"{local_file_path}.faststart.mp4",
+                    f"{local_file_path}.faststart.mov",
+                ):
                     try:
                         if temp_path and os.path.exists(temp_path):
                             os.remove(temp_path)
@@ -958,7 +1206,7 @@ def complete_multipart(match_id: str, complete_data: MultipartComplete, backgrou
     _verify_match_owner(match, current_user)
     
     orig_filename = complete_data.original_filename
-    ext = os.path.splitext(orig_filename)[1].lower() or ".mp4"
+    ext = _validate_video_extension(orig_filename)
     user_prefix = _get_user_storage_prefix(match)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
     remote_path = f"uploads/{unique_storage_name}"
@@ -1004,13 +1252,16 @@ def complete_multipart(match_id: str, complete_data: MultipartComplete, backgrou
 @app.get("/api/matches/{match_id}/upload/parts")
 def list_parts(match_id: str, upload_id: str, original_filename: str, current_user: dict = Depends(get_current_user)):
     """Lists already uploaded parts for an active multipart upload session."""
-    try:
-        record = db.get_match(match_id)
-        match = Match.model_validate(record) if record else None
-    except Exception:
-        match = None
-    user_prefix = _get_user_storage_prefix(match or current_user)
-    ext = os.path.splitext(original_filename)[1].lower() or ".mp4"
+    record = db.get_match(match_id)
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Match with ID {match_id} not found."
+        )
+    match = Match.model_validate(record)
+    _verify_match_owner(match, current_user)
+    user_prefix = _get_user_storage_prefix(match)
+    ext = _validate_video_extension(original_filename)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
     remote_path = f"uploads/{unique_storage_name}"
     
@@ -1087,14 +1338,14 @@ def stream_match_preview(match_id: str, request: Request, background_tasks: Back
     target_filename = None
     queued_preview = False
 
+    height = record.get("height")
     if res == "480p":
         target_filename = preview_480 or preview_720
-        if not preview_480:
+        if not preview_480 and ((height or 0) > 480 or not height):
             background_tasks.add_task(enqueue_match_previews, match_id)
             queued_preview = True
     else:  # 720p or default
         target_filename = preview_720 or preview_480
-        height = record.get("height")
         if res in (None, "720p") and not preview_720 and ((height or 0) > 720 or not height):
             background_tasks.add_task(enqueue_match_previews, match_id)
             queued_preview = True
@@ -1130,7 +1381,12 @@ def stream_match_preview(match_id: str, request: Request, background_tasks: Back
                 return StreamingResponse(stream_data["iter"], status_code=stream_data["status_code"], headers=headers)
 
     # Fall back to standard match video stream and auto-trigger preview generation in background
-    if not queued_preview:
+    needs_preview_for_res = (
+        ((height or 0) > 480 or not height)
+        if res == "480p"
+        else ((height or 0) > 720 or not height)
+    )
+    if not queued_preview and needs_preview_for_res:
         background_tasks.add_task(enqueue_match_previews, match_id)
     return stream_match_video(match_id, request)
 
@@ -1145,21 +1401,35 @@ def get_match_thumbnail(match_id: str, time: float = 0.0):
     if not match.video_filename:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Match does not have an uploaded video yet.")
         
-    local_base = getattr(storage, "base_dir", "storage")
-    local_path = os.path.join(local_base, "uploads", match.video_filename)
-    if not os.path.exists(local_path):
-        # If running in S3 mode (or file not present locally), fetch from storage provider
-        success_download = storage.download_file(f"uploads/{match.video_filename}", local_path)
-        if not success_download or not os.path.exists(local_path):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video file missing on server or storage bucket.")
+    from app.storage import S3StorageProvider
+    is_s3 = isinstance(storage, S3StorageProvider) or os.getenv("STORAGE_TYPE") == "s3"
 
-        
-    temp_thumb_dir = os.path.join(local_base, "temp_thumbs")
+    temp_thumb_dir = os.path.join(tempfile.gettempdir(), "tt_thumbs")
+    os.makedirs(temp_thumb_dir, exist_ok=True)
     thumb_path = os.path.join(temp_thumb_dir, f"{match_id}_{int(time * 100)}.jpg")
     
     if not os.path.exists(thumb_path):
+        if is_s3:
+            video_source = storage.get_download_url(f"uploads/{match.video_filename}", expiration=600)
+            if not video_source:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Video file missing on server or storage bucket."
+                )
+        else:
+            local_base = getattr(storage, "base_dir", "storage")
+            local_path = os.path.join(local_base, "uploads", match.video_filename)
+            if not os.path.exists(local_path):
+                success_download = storage.download_file(f"uploads/{match.video_filename}", local_path)
+                if not success_download or not os.path.exists(local_path):
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Video file missing on server or storage bucket."
+                    )
+            video_source = local_path
+
         from app.video_utils import generate_frame_thumbnail
-        success = generate_frame_thumbnail(local_path, thumb_path, timestamp=time)
+        success = generate_frame_thumbnail(video_source, thumb_path, timestamp=time)
         if not success:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1170,12 +1440,23 @@ def get_match_thumbnail(match_id: str, time: float = 0.0):
 
 
 @app.post("/api/matches/{match_id}/upload/abort")
-def abort_multipart(match_id: str, upload_id: str, original_filename: str):
+def abort_multipart(
+    match_id: str,
+    upload_id: str,
+    original_filename: str,
+    current_user: dict = Depends(get_current_user),
+):
     """Aborts a multipart upload and deletes all uploaded temporary chunks."""
     record = db.get_match(match_id)
-    match = Match.model_validate(record) if record else None
+    if not record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Match with ID {match_id} not found."
+        )
+    match = Match.model_validate(record)
+    _verify_match_owner(match, current_user)
     user_prefix = _get_user_storage_prefix(match)
-    ext = os.path.splitext(original_filename)[1].lower() or ".mp4"
+    ext = _validate_video_extension(original_filename)
     unique_storage_name = f"{user_prefix}/{match_id}{ext}"
     remote_path = f"uploads/{unique_storage_name}"
     
@@ -1229,7 +1510,10 @@ def delete_match(match_id: str, current_user: dict = Depends(get_current_user)):
         keys_to_delete.append(f"previews/{match.preview_video_480p_filename}")
     if match.rendered_video_filename:
         keys_to_delete.append(f"renders/{match.rendered_video_filename}")
+    from app.youtube_uploader import cancel_youtube_upload
     for render_job in (match.renders or []):
+        if render_job.youtube_upload and render_job.youtube_upload.status == "uploading":
+            cancel_youtube_upload(match_id, render_job.id, db)
         if render_job.filename:
             keys_to_delete.append(f"renders/{render_job.filename}")
 

@@ -1,5 +1,5 @@
-from pydantic import BaseModel, Field
-from typing import List, Optional, Dict
+from pydantic import BaseModel, Field, field_validator
+from typing import List, Optional, Dict, Literal
 from datetime import datetime
 import shortuuid
 
@@ -31,6 +31,37 @@ class RenderOptions(BaseModel):
     cpu_mode: bool = Field(True, description="Whether to use CPU software encoding (libx264) vs GPU hardware")
 
 
+class YouTubeUploadInfo(BaseModel):
+    status: str = Field("idle", description="Upload status: 'uploading', 'completed', 'failed', or 'cancelled'")
+    progress: int = Field(0, description="Upload completion percentage (0 to 100)")
+    stage: str = Field("Initializing", description="Human-readable upload stage")
+    title: Optional[str] = Field(None, description="YouTube video title")
+    privacy_status: Optional[str] = Field("unlisted", description="Requested privacy status: 'private', 'unlisted', or 'public'")
+    video_id: Optional[str] = Field(None, description="Uploaded YouTube video ID")
+    video_url: Optional[str] = Field(None, description="Public/unlisted watch URL on YouTube")
+    studio_url: Optional[str] = Field(None, description="YouTube Studio edit URL for managing visibility/settings")
+    error: Optional[str] = Field(None, description="Error message if upload failed")
+    started_at: Optional[str] = Field(None, description="ISO timestamp when upload started")
+    completed_at: Optional[str] = Field(None, description="ISO timestamp when upload completed")
+
+
+class YouTubeUploadRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=100, description="YouTube video title (1-100 chars)")
+    description: str = Field("", max_length=5000, description="YouTube video description (max 5000 chars)")
+    privacy_status: Literal["private", "unlisted", "public"] = Field("unlisted", description="Desired YouTube visibility")
+    tags: Optional[List[str]] = Field(None, description="Optional YouTube video tags")
+    auth_code: Optional[str] = Field(None, description="One-time Google OAuth authorization code (GIS Code Model)")
+    access_token: Optional[str] = Field(None, description="Short-lived Google OAuth access token (GIS Token Model)")
+
+    @field_validator("title")
+    @classmethod
+    def validate_title_non_blank(cls, v: str) -> str:
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("Video title cannot be empty or whitespace only.")
+        return stripped
+
+
 class RenderJob(BaseModel):
     id: str = Field(default_factory=lambda: shortuuid.uuid(), description="Unique identifier for this render job")
     type: str = Field("full_match", description="Type of render ('full_match' or 'highlights')")
@@ -46,6 +77,7 @@ class RenderJob(BaseModel):
     render_duration_seconds: Optional[float] = Field(None, description="Total render execution duration in seconds")
     video_duration_seconds: Optional[float] = Field(None, description="Actual duration of the output video in seconds")
     video_url: Optional[str] = Field(None, description="Playback/download URL for the rendered video")
+    youtube_upload: Optional[YouTubeUploadInfo] = Field(None, description="Latest YouTube upload status and metadata")
 
 
 class RenderCreate(BaseModel):

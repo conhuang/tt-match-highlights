@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { Match, MatchEvent, RenderOptions } from '../types';
+import { Match, MatchEvent, RenderJob, RenderOptions } from '../types';
 import { WorkspaceHeader } from './WorkspaceHeader';
 import { VideoSection } from './VideoSection';
 import { StatusPanel } from './StatusPanel';
@@ -14,10 +14,12 @@ import {
     createRenderJob,
     fetchMatchRenders,
     deleteRenderJob,
-    cancelRenderJob
+    cancelRenderJob,
+    cancelYouTubeUpload
 } from '../services/api';
 import { RenderOptionsForm } from './RenderOptionsForm';
 import { FirstServerCard } from './FirstServerCard';
+import { YouTubeUploadModal } from './YouTubeUploadModal';
 
 const AUTOSAVE_DEBOUNCE_MS = 400;
 const VIDEO_RECOVERY_COOLDOWN_MS = 15000;
@@ -53,6 +55,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     const videoRef = useRef<HTMLVideoElement>(null);
     const [pendingStartTime, setPendingStartTime] = useState<number | null>(null);
     const [isRenderingJob, setIsRenderingJob] = useState<boolean>(false);
+    const [youtubeModalRender, setYoutubeModalRender] = useState<RenderJob | null>(null);
 
     // Derive primitive URL strings so useMemo only recomputes when an actual URL string changes
     const url480 = currentMatch.preview_resolutions?.['480p'] || `/api/matches/${currentMatch.id}/preview?res=480p`;
@@ -111,14 +114,31 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         videoRecoveryRef.current.attempts = 0;
     }, []);
 
-    const handleVideoError = useCallback(async (e: React.SyntheticEvent<HTMLVideoElement>) => {
+    const mergeRefreshedVideoFields = useCallback((prev: Match, refreshed: Match): Match => {
+        if (prev.id !== refreshed.id) return prev;
+        return {
+            ...prev,
+            video_url: refreshed.video_url ?? prev.video_url,
+            preview_video_url: refreshed.preview_video_url ?? prev.preview_video_url,
+            preview_video_filename: refreshed.preview_video_filename ?? prev.preview_video_filename,
+            preview_video_480p_filename: refreshed.preview_video_480p_filename ?? prev.preview_video_480p_filename,
+            preview_resolutions: refreshed.preview_resolutions ?? prev.preview_resolutions,
+            rendered_video_url: refreshed.rendered_video_url ?? prev.rendered_video_url,
+            renders: prev.renders?.map(r => {
+                const updatedRender = refreshed.renders?.find(rr => rr.id === r.id);
+                return updatedRender?.video_url ? { ...r, video_url: updatedRender.video_url } : r;
+            }) || refreshed.renders || []
+        };
+    }, []);
+
+    const handleVideoError = useCallback(async (e: React.SyntheticEvent<HTMLVideoElement>): Promise<boolean> => {
         const video = e.currentTarget;
         const now = Date.now();
         const tracker = videoRecoveryRef.current;
 
-        if (tracker.inFlight) return;
+        if (tracker.inFlight) return false;
         if (tracker.attempts >= MAX_VIDEO_RECOVERY_ATTEMPTS && (now - tracker.lastAttemptAt) < VIDEO_RECOVERY_COOLDOWN_MS) {
-            return;
+            return false;
         }
         if ((now - tracker.lastAttemptAt) >= VIDEO_RECOVERY_COOLDOWN_MS) {
             tracker.attempts = 0;
@@ -135,24 +155,11 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         try {
             const refreshed = await fetchMatch(targetMatchId, { refreshUrls: true });
 
-            // Merge only refreshed URL fields for the matching match ID so newer local event edits are preserved
-            onMatchUpdated(prev => {
-                if (prev.id !== refreshed.id) return prev;
-                return {
-                    ...prev,
-                    video_url: refreshed.video_url ?? prev.video_url,
-                    preview_video_url: refreshed.preview_video_url ?? prev.preview_video_url,
-                    preview_resolutions: refreshed.preview_resolutions ?? prev.preview_resolutions,
-                    rendered_video_url: refreshed.rendered_video_url ?? prev.rendered_video_url,
-                    renders: prev.renders?.map(r => {
-                        const updatedRender = refreshed.renders?.find(rr => rr.id === r.id);
-                        return updatedRender?.video_url ? { ...r, video_url: updatedRender.video_url } : r;
-                    }) || refreshed.renders || []
-                };
-            }, targetMatchId);
+            // Merge only refreshed URL/preview fields for the matching match ID so newer local event edits are preserved
+            onMatchUpdated(prev => mergeRefreshedVideoFields(prev, refreshed), targetMatchId);
 
             if (matchIdRef.current !== targetMatchId) {
-                return;
+                return false;
             }
 
             let nextSrc: string | undefined;
@@ -166,6 +173,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     setWasPlaying(shouldResume);
                     setActivePreviewUrl(nextSrc);
                     setActiveVideoSrc(nextSrc);
+                    return true;
                 }
             } else {
                 const refreshedMap: Record<string, string> = {
@@ -179,14 +187,17 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     setPendingSeekTime(resumeTime);
                     setWasPlaying(shouldResume);
                     setActiveVideoSrc(nextSrc);
+                    return true;
                 }
             }
+            return false;
         } catch (err) {
             console.error('Failed to refresh expired video URL:', err);
+            return false;
         } finally {
             tracker.inFlight = false;
         }
-    }, [currentMatch.id, activePreviewUrl, activePreviewRenderId, selectedResolution, activeVideoSrc, onMatchUpdated]);
+    }, [currentMatch.id, activePreviewUrl, activePreviewRenderId, selectedResolution, activeVideoSrc, onMatchUpdated, mergeRefreshedVideoFields]);
 
     const handleSelectResolution = (resId: string) => {
         if (resId === selectedResolution) return;
@@ -198,13 +209,58 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         localStorage.setItem('tt_preferred_resolution', resId);
     };
 
-    // Polling for active render jobs progress — keyed strictly on match ID + boolean active flag
-    const hasActiveRender = Boolean(
-        currentMatch.renders?.some(r => r.status === 'rendering' || r.status === 'pending')
-    );
+    const handleRetryVideo = useCallback(async () => {
+        const targetMatchId = currentMatch.id;
+        let resolvedSrc = activeVideoSrc;
+        try {
+            const refreshed = await fetchMatch(targetMatchId, { refreshUrls: true });
+            onMatchUpdated(prev => mergeRefreshedVideoFields(prev, refreshed), targetMatchId);
+            if (matchIdRef.current !== targetMatchId) {
+                return;
+            }
+            if (activePreviewUrl) {
+                const matchedRender = activePreviewRenderId
+                    ? refreshed.renders?.find(r => r.id === activePreviewRenderId)
+                    : undefined;
+                resolvedSrc = matchedRender?.video_url || activePreviewUrl;
+                if (resolvedSrc !== activePreviewUrl) {
+                    setActivePreviewUrl(resolvedSrc);
+                    setActiveVideoSrc(resolvedSrc);
+                    return;
+                }
+            } else {
+                const refreshedMap: Record<string, string> = {
+                    '480p': refreshed.preview_resolutions?.['480p'] || `/api/matches/${targetMatchId}/preview?res=480p`,
+                    '720p': refreshed.preview_resolutions?.['720p'] || refreshed.preview_video_url || `/api/matches/${targetMatchId}/preview?res=720p`,
+                    original: refreshed.preview_resolutions?.['original'] || refreshed.video_url || `/api/matches/${targetMatchId}/stream`
+                };
+                resolutionUrlMapRef.current = refreshedMap;
+                resolvedSrc = refreshedMap[selectedResolution] || refreshedMap['720p'] || refreshedMap.original;
+                if (resolvedSrc !== activeVideoSrc) {
+                    setActiveVideoSrc(resolvedSrc);
+                    return;
+                }
+            }
+        } catch (err) {
+            console.error('Failed to refresh match for video retry:', err);
+        }
 
+        // URL did not change; suppress immediate duplicate auto-recovery fetch on error and reload manually
+        videoRecoveryRef.current.attempts = MAX_VIDEO_RECOVERY_ATTEMPTS;
+        videoRecoveryRef.current.lastAttemptAt = Date.now();
+        if (videoRef.current) {
+            videoRef.current.load();
+        }
+    }, [currentMatch.id, activeVideoSrc, onMatchUpdated, mergeRefreshedVideoFields, activePreviewUrl, activePreviewRenderId, selectedResolution]);
+
+    // Polling for active render jobs and YouTube uploads — keyed strictly on match ID + boolean active flag
+    const hasActiveRenderOrUpload = Boolean(
+        currentMatch.renders?.some(
+            r => r.status === 'rendering' || r.status === 'pending' || r.youtube_upload?.status === 'uploading'
+        )
+    );
     useEffect(() => {
-        if (!hasActiveRender) return;
+        if (!hasActiveRenderOrUpload) return;
 
         const targetMatchId = currentMatch.id;
         const interval = setInterval(async () => {
@@ -220,7 +276,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         }, 2500);
 
         return () => clearInterval(interval);
-    }, [currentMatch.id, hasActiveRender, onMatchUpdated]);
+    }, [currentMatch.id, hasActiveRenderOrUpload, onMatchUpdated]);
 
     // Debounced, sequenced autosave with in-flight flush tracking & per-match isolation
     const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');
@@ -336,6 +392,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             setActivePreviewRenderId(null);
             setPendingStartTime(null);
             setSaveStatus('idle');
+            setYoutubeModalRender(null);
         }
     }, [currentMatch.id, flushPendingSave]);
 
@@ -423,7 +480,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
     // Attach shortcuts hook
     useKeyboardShortcuts({
-        isActive: true,
+        isActive: !youtubeModalRender,
         currentMatch,
         videoRef,
         pendingStartTime,
@@ -542,6 +599,30 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         }
     };
 
+    const handleCancelYouTubeUpload = async (renderId: string) => {
+        const targetMatchId = currentMatch.id;
+        try {
+            await cancelYouTubeUpload(targetMatchId, renderId);
+            const renders = await fetchMatchRenders(targetMatchId);
+            onMatchUpdated(prev => (prev.id !== targetMatchId ? prev : {
+                ...prev,
+                renders
+            }), targetMatchId);
+        } catch (err: any) {
+            alert(err.message || 'Failed to cancel YouTube upload.');
+        }
+    };
+
+    const handleYouTubeUploadStarted = useCallback((updatedJob: RenderJob) => {
+        const targetMatchId = currentMatch.id;
+        onMatchUpdated(prev => {
+            if (prev.id !== targetMatchId) return prev;
+            const existing = prev.renders || [];
+            const nextRenders = existing.map(r => (r.id === updatedJob.id ? { ...r, ...updatedJob } : r));
+            return { ...prev, renders: nextRenders };
+        }, targetMatchId);
+    }, [currentMatch.id, onMatchUpdated]);
+
     const handlePreviewRender = (videoUrl: string) => {
         const matched = currentMatch.renders?.find(r => r.video_url === videoUrl);
         setActivePreviewRenderId(matched?.id || null);
@@ -591,6 +672,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                         pendingSeekTime={pendingSeekTime}
                         wasPlaying={wasPlaying}
                         onSeekRestored={() => setPendingSeekTime(null)}
+                        onRetryVideo={handleRetryVideo}
                         onVideoError={handleVideoError}
                         onVideoCanPlay={handleVideoCanPlay}
                     />
@@ -604,6 +686,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                         onPreviewRender={handlePreviewRender}
                         onDeleteRender={handleDeleteRender}
                         onCancelRender={handleCancelRender}
+                        onOpenYouTubeUpload={(render) => setYoutubeModalRender(render)}
+                        onCancelYouTubeUpload={handleCancelYouTubeUpload}
                         activePreviewUrl={activePreviewUrl}
                         onResetToOriginalVideo={handleResetToOriginalVideo}
                     />
@@ -650,6 +734,14 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                     />
                 </div>
             </div>
+
+            <YouTubeUploadModal
+                isOpen={Boolean(youtubeModalRender)}
+                match={currentMatch}
+                renderJob={youtubeModalRender}
+                onClose={() => setYoutubeModalRender(null)}
+                onUploadStarted={handleYouTubeUploadStarted}
+            />
         </div>
     );
 };

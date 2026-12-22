@@ -29,9 +29,11 @@ def _parse_non_negative_int(env_var: str, default: int) -> int:
 # Strictly bound heavy FFmpeg workloads on small instances (e.g., t4g.small 2 vCPU / 2 GB RAM)
 MAX_CONCURRENT_RENDERS = _parse_positive_int("MAX_CONCURRENT_RENDERS", 1)
 MAX_CONCURRENT_POST_UPLOAD = _parse_positive_int("MAX_CONCURRENT_POST_UPLOAD", 1)
+MAX_CONCURRENT_YOUTUBE_UPLOADS = _parse_positive_int("MAX_CONCURRENT_YOUTUBE_UPLOADS", 2)
 
 render_semaphore = threading.Semaphore(MAX_CONCURRENT_RENDERS)
 post_upload_semaphore = threading.Semaphore(MAX_CONCURRENT_POST_UPLOAD)
+youtube_upload_semaphore = threading.Semaphore(MAX_CONCURRENT_YOUTUBE_UPLOADS)
 
 _active_renders_lock = threading.Lock()
 _active_render_ids: Set[str] = set()
