@@ -334,7 +334,7 @@ class TestAudioSyncRegression(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-map") + 1], "[vscaled]")
 
     def test_build_ffmpeg_clip_cmd_hdr_hlg_tonemaps_to_bt709_sdr(self):
-        """Verify HDR HLG (iPhone Dolby Vision 8.4) clips tone-map cleanly to BT.709 SDR TV-range."""
+        """Verify HDR HLG (iPhone Dolby Vision 8.4) clips tone-map cleanly to BT.709/sRGB (NCLC 1-13-1) TV-range."""
         from app.render_adapter import build_ffmpeg_clip_cmd
         cmd = build_ffmpeg_clip_cmd(
             start_time=0.0,
@@ -356,27 +356,27 @@ class TestAudioSyncRegression(unittest.TestCase):
         self.assertIn("setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc", fg)
         self.assertIn("zscale=w=1920:h=1080:t=linear:npl=100", fg)
         self.assertIn("tonemap=tonemap=hable:desat=0", fg)
-        self.assertIn("zscale=t=bt709:m=bt709:r=tv,format=yuv420p,setsar=1", fg)
+        self.assertIn("zscale=t=iec61966-2-1:m=bt709:r=tv,format=yuv420p,setsar=1", fg)
         self.assertEqual(cmd[cmd.index("-color_primaries") + 1], "bt709")
-        self.assertEqual(cmd[cmd.index("-color_trc") + 1], "bt709")
+        self.assertEqual(cmd[cmd.index("-color_trc") + 1], "iec61966-2-1")
         self.assertEqual(cmd[cmd.index("-colorspace") + 1], "bt709")
         self.assertEqual(cmd[cmd.index("-color_range") + 1], "tv")
         self.assertEqual(
             cmd[cmd.index("-bsf:v") + 1],
-            "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0"
+            "h264_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0"
         )
 
     def test_build_hdr_to_sdr_filter_bt2020_sdr_skips_tonemap(self):
-        """Verify BT.2020 SDR (bt2020-10 transfer) converts gamut to BT.709 without applying HDR tonemap."""
+        """Verify BT.2020 SDR (bt2020-10 transfer) converts gamut to BT.709/sRGB without applying HDR tonemap."""
         from app.render_adapter import build_hdr_to_sdr_filter
         flt = build_hdr_to_sdr_filter(1920, 1080, "bt2020", "bt2020-10", "bt2020nc")
-        self.assertIn("zscale=w=1920:h=1080:p=bt709:t=bt709:m=bt709:r=tv", flt)
+        self.assertIn("zscale=w=1920:h=1080:p=bt709:t=iec61966-2-1:m=bt709:r=tv", flt)
         self.assertNotIn("tonemap=", flt)
 
     @patch("subprocess.Popen")
     @patch("subprocess.run")
     def test_execute_render_job_hdr_normalizes_cards_clips_and_concat_to_bt709_tv(self, mock_run, mock_popen):
-        """Verify execute_render_job emits consistent BT.709 SDR TV-range tags across cards, clips, and concat for HDR sources."""
+        """Verify execute_render_job emits consistent NCLC 1-13-1 TV-range tags across cards, clips, and concat for HDR sources."""
         def side_effect_run(cmd, *args, **kwargs):
             mock_res = MagicMock(returncode=0)
             if "r_frame_rate" in " ".join(cmd):
@@ -449,11 +449,11 @@ class TestAudioSyncRegression(unittest.TestCase):
         ffmpeg_cmds = [c[0][0] for c in mock_popen.call_args_list if c[0][0][0] == "ffmpeg"]
         # Expect: card_game_1, clip_event_0, concat
         self.assertEqual(len(ffmpeg_cmds), 3)
-        expected_bsf = "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0"
+        expected_bsf = "h264_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0"
 
         for cmd in ffmpeg_cmds:
             self.assertEqual(cmd[cmd.index("-color_primaries") + 1], "bt709")
-            self.assertEqual(cmd[cmd.index("-color_trc") + 1], "bt709")
+            self.assertEqual(cmd[cmd.index("-color_trc") + 1], "iec61966-2-1")
             self.assertEqual(cmd[cmd.index("-colorspace") + 1], "bt709")
             self.assertEqual(cmd[cmd.index("-color_range") + 1], "tv")
             self.assertEqual(cmd[cmd.index("-bsf:v") + 1], expected_bsf)
@@ -462,10 +462,11 @@ class TestAudioSyncRegression(unittest.TestCase):
         card_cmd = ffmpeg_cmds[0]
         self.assertIn("in_range=pc:out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1", card_cmd[card_cmd.index("-vf") + 1])
 
-        # Clip command runs HDR tone-mapping to BT.709 SDR and converts overlay with bt709 matrix
+        # Clip command runs HDR tone-mapping to BT.709/sRGB SDR and converts overlay with bt709 matrix
         clip_cmd = ffmpeg_cmds[1]
         clip_fg = clip_cmd[clip_cmd.index("-filter_complex") + 1]
         self.assertIn("tonemap=tonemap=hable:desat=0", clip_fg)
+        self.assertIn("zscale=t=iec61966-2-1:m=bt709:r=tv", clip_fg)
         self.assertIn("[1:v]scale=in_range=pc:out_color_matrix=bt709:out_range=tv,format=yuva420p[ov]", clip_fg)
 
     @patch("subprocess.run")
@@ -514,7 +515,7 @@ class TestAudioSyncRegression(unittest.TestCase):
             self.assertNotIn("out_color_matrix=bt2020", fg)
 
     def test_bt2020_non_hdr_edge_cases_never_apply_tonemap(self):
-        """Verify wide-gamut non-HDR streams gamut-map to BT.709 without darkening SDR via tonemap."""
+        """Verify wide-gamut non-HDR streams gamut-map to BT.709/sRGB without darkening SDR via tonemap."""
         from tt_video_editor.color_utils import (
             parse_stream_color_metadata,
             build_hdr_to_sdr_filter,
@@ -532,7 +533,7 @@ class TestAudioSyncRegression(unittest.TestCase):
         self.assertTrue(meta1["is_hdr"])
         f1 = build_hdr_to_sdr_filter(1920, 1080, meta1["color_primaries"], meta1["color_trc"], meta1["color_space"])
         self.assertIn("setparams=color_primaries=bt2020:color_trc=bt709:colorspace=bt709", f1)
-        self.assertIn("zscale=w=1920:h=1080:p=bt709:t=bt709:m=bt709:r=tv", f1)
+        self.assertIn("zscale=w=1920:h=1080:p=bt709:t=iec61966-2-1:m=bt709:r=tv", f1)
         self.assertNotIn("tonemap=", f1)
 
         # 2. bt2020nc + iec61966-2-1 / smpte170m / gamma22 (mapped to bt470m for setparams)
@@ -603,17 +604,17 @@ class TestAudioSyncRegression(unittest.TestCase):
         )
 
     def test_build_ffmpeg_card_and_concat_cmd_with_is_hdr_true(self):
-        """Verify direct calls to card and concat builders with is_hdr=True normalize to BT.709 TV-range."""
+        """Verify direct calls to card and concat builders with is_hdr=True normalize to NCLC 1-13-1 TV-range."""
         from app.render_adapter import build_ffmpeg_card_cmd, build_ffmpeg_concat_cmd
 
-        expected_bsf = "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0"
+        expected_bsf = "h264_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0"
         card_cmd = build_ffmpeg_card_cmd(
             "/tmp/card.png", 2.0, 1920, 1080, "libx264", ["-preset", "superfast"],
             "bt2020", "arib-std-b67", "bt2020nc", "60.0", "/tmp/card.mp4", is_hdr=True
         )
         self.assertIn("out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1", card_cmd[card_cmd.index("-vf") + 1])
         self.assertEqual(card_cmd[card_cmd.index("-color_primaries") + 1], "bt709")
-        self.assertEqual(card_cmd[card_cmd.index("-color_trc") + 1], "bt709")
+        self.assertEqual(card_cmd[card_cmd.index("-color_trc") + 1], "iec61966-2-1")
         self.assertEqual(card_cmd[card_cmd.index("-colorspace") + 1], "bt709")
         self.assertEqual(card_cmd[card_cmd.index("-color_range") + 1], "tv")
         self.assertEqual(card_cmd[card_cmd.index("-bsf:v") + 1], expected_bsf)
@@ -623,7 +624,7 @@ class TestAudioSyncRegression(unittest.TestCase):
             color_primaries="bt2020", color_trc="arib-std-b67", color_space="bt2020nc", is_hdr=True
         )
         self.assertEqual(concat_cmd[concat_cmd.index("-color_primaries") + 1], "bt709")
-        self.assertEqual(concat_cmd[concat_cmd.index("-color_trc") + 1], "bt709")
+        self.assertEqual(concat_cmd[concat_cmd.index("-color_trc") + 1], "iec61966-2-1")
         self.assertEqual(concat_cmd[concat_cmd.index("-colorspace") + 1], "bt709")
         self.assertEqual(concat_cmd[concat_cmd.index("-color_range") + 1], "tv")
         self.assertEqual(concat_cmd[concat_cmd.index("-bsf:v") + 1], expected_bsf)
@@ -659,7 +660,7 @@ class TestAudioSyncRegression(unittest.TestCase):
     @patch("app.video_utils.subprocess.Popen")
     @patch("app.video_utils.subprocess.run")
     def test_generate_preview_tonemaps_hdr_to_8bit_bt709(self, mock_run, mock_popen):
-        """Verify generate_preview tone-maps HDR sources to 8-bit yuv420p BT.709 SDR with dynamic height scaling."""
+        """Verify generate_preview tone-maps HDR sources to 8-bit yuv420p BT.709/sRGB (NCLC 1-13-1) with dynamic height scaling."""
         from app.video_utils import generate_preview
         import tempfile
 
@@ -700,15 +701,20 @@ class TestAudioSyncRegression(unittest.TestCase):
         vf = cmd[cmd.index("-vf") + 1]
         self.assertIn("zscale=w=-2:h='min(720,ih)':t=linear:npl=100", vf)
         self.assertIn("tonemap=tonemap=hable:desat=0", vf)
+        self.assertIn("zscale=t=iec61966-2-1:m=bt709:r=tv", vf)
         self.assertEqual(cmd[cmd.index("-pix_fmt") + 1], "yuv420p")
         self.assertEqual(cmd[cmd.index("-color_primaries") + 1], "bt709")
-        self.assertEqual(cmd[cmd.index("-color_trc") + 1], "bt709")
+        self.assertEqual(cmd[cmd.index("-color_trc") + 1], "iec61966-2-1")
         self.assertEqual(cmd[cmd.index("-colorspace") + 1], "bt709")
+        self.assertEqual(
+            cmd[cmd.index("-bsf:v") + 1],
+            "h264_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0"
+        )
         self.assertEqual(cmd[cmd.index("-color_range") + 1], "tv")
         self.assertEqual(cmd[cmd.index("-c:a") + 1], "aac")
 
     def test_real_ffmpeg_hdr_hlg_card_clip_concat_and_preview_smoke(self):
-        """Real-FFmpeg end-to-end smoke test verifying 10-bit HLG -> BT.709 SDR parity across card, clip, concat, and preview."""
+        """Real-FFmpeg end-to-end smoke test verifying 10-bit HLG -> NCLC 1-13-1 SDR parity across card, clip, concat, and preview."""
         import shutil
         import subprocess
         import tempfile
@@ -784,7 +790,7 @@ class TestAudioSyncRegression(unittest.TestCase):
                 self.assertEqual(st["pix_fmt"], "yuv420p")
                 self.assertEqual(st["color_range"], "tv")
                 self.assertEqual(st["color_primaries"], "bt709")
-                self.assertEqual(st["color_transfer"], "bt709")
+                self.assertEqual(st["color_transfer"], "iec61966-2-1")
                 self.assertEqual(st["color_space"], "bt709")
                 self.assertEqual(st["sample_aspect_ratio"], "1:1")
 

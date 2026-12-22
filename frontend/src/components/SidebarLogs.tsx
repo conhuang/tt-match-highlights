@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { Match } from '../types';
-import { Trash2, Star, Edit3, Check, Clock, X, ArrowUpDown, Download, Save } from 'lucide-react';
+import { Match, SaveStatus } from '../types';
+import { Trash2, Star, Edit3, Check, Clock, X, ArrowUpDown, Download, Save, RefreshCw, AlertCircle } from 'lucide-react';
 import { Button } from './ui';
 import { computeScoresAndGames } from '../utils/scoring';
 import { exportEventsToCSV } from '../utils/csvExporter';
@@ -14,7 +14,8 @@ interface SidebarLogsProps {
     onUpdateWinner?: (index: number, winner: string | null) => void;
     onDeleteEvent: (index: number) => void;
     onSaveEvents?: () => void;
-    saveStatus?: 'idle' | 'saving' | 'saved' | 'failed';
+    onRetrySave?: () => void;
+    saveStatus?: SaveStatus;
     getCurrentVideoTime?: () => number;
 }
 
@@ -58,6 +59,7 @@ export const SidebarLogs: React.FC<SidebarLogsProps> = ({
     onUpdateWinner,
     onDeleteEvent,
     onSaveEvents,
+    onRetrySave,
     saveStatus = 'idle',
     getCurrentVideoTime
 }) => {
@@ -314,24 +316,63 @@ export const SidebarLogs: React.FC<SidebarLogsProps> = ({
                 )}
             </div>
 
+            {saveStatus === 'retrying' && (
+                <div className="save-status-banner retrying" role="status">
+                    <span className="save-status-text">
+                        <RefreshCw size={13} className="spin-icon" />
+                        Retrying...
+                    </span>
+                </div>
+            )}
+
+            {saveStatus === 'failed' && (
+                <div className="save-status-banner failed" role="alert">
+                    <span className="save-status-text">
+                        <AlertCircle size={13} />
+                        Save failed (backed up locally)
+                    </span>
+                    <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={<RefreshCw size={12} />}
+                        onClick={onRetrySave || onSaveEvents}
+                    >
+                        Retry Save
+                    </Button>
+                </div>
+            )}
+
             <div className="workspace-actions">
                 <Button
                     variant="primary"
-                    icon={<Save size={16} />}
-                    onClick={onSaveEvents}
-                    disabled={saveStatus === 'saving'}
-                    style={{ flex: 1 }}
+                    icon={
+                        saveStatus === 'retrying' ? (
+                            <RefreshCw size={16} className="spin-icon" />
+                        ) : saveStatus === 'saved' ? (
+                            <Check size={16} />
+                        ) : (
+                            <Save size={16} />
+                        )
+                    }
+                    onClick={saveStatus === 'failed' && onRetrySave ? onRetrySave : onSaveEvents}
+                    disabled={saveStatus === 'saving' || saveStatus === 'retrying'}
+                    className="workspace-action-btn"
                 >
-                    {saveStatus === 'saving' ? 'Saving...' : saveStatus === 'saved' ? 'Saved ✓' : 'Save Events'}
+                    {saveStatus === 'saving'
+                        ? 'Saving...'
+                        : saveStatus === 'retrying'
+                        ? 'Retrying...'
+                        : saveStatus === 'saved'
+                        ? 'Saved'
+                        : 'Save Events'}
                 </Button>
                 <Button
                     variant="secondary"
                     icon={<Download size={16} />}
-                    className="download-csv-btn"
+                    className="download-csv-btn workspace-action-btn"
                     onClick={() => exportEventsToCSV(currentMatch)}
                     disabled={rawEvents.length === 0}
                     title="Export point logs and rally details to CSV"
-                    style={{ flex: 1 }}
                 >
                     Export CSV
                 </Button>
