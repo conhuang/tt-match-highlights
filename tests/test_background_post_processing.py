@@ -86,11 +86,12 @@ class TestBackgroundPostProcessing(unittest.TestCase):
             parts=[{"PartNumber": 1, "ETag": "etag1"}]
         )
 
-        response = complete_multipart(
-            match_id=self.match_id,
-            complete_data=complete_data,
-            background_tasks=mock_bg_tasks
-        )
+        with patch.dict(os.environ, {"USE_DURABLE_WORKER": "false"}):
+            response = complete_multipart(
+                match_id=self.match_id,
+                complete_data=complete_data,
+                background_tasks=mock_bg_tasks
+            )
 
         self.assertEqual(response["status"], "upload_successful")
         self.assertEqual(response["video_filename"], f"admin/{self.match_id}.mp4")

@@ -24,5 +24,8 @@ RUN pip install --no-cache-dir --no-deps -e .
 # Copy compiled React static assets from Stage 1 into app/static/
 COPY --from=frontend-builder /app/app/static /app/app/static
 
+# Pre-create persistent work directory (mounted from host in worker container)
+RUN mkdir -p /app/work
+
 EXPOSE 80
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "80"]

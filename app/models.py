@@ -68,7 +68,7 @@ class RenderJob(BaseModel):
     label: str = Field("Full Scored Match", description="Human-readable title for this render")
     filename: Optional[str] = Field(None, description="Filename of the rendered output video")
     options: RenderOptions = Field(default_factory=RenderOptions, description="Render configuration options")
-    status: str = Field("rendering", description="Current status: 'rendering', 'completed', or 'failed'")
+    status: str = Field("rendering", description="Current status: 'queued', 'pending', 'rendering', 'completed', or 'failed'")
     progress: int = Field(0, description="Completion percentage (0 to 100)")
     stage: str = Field("Initializing", description="Human-readable stage description")
     error: Optional[str] = Field(None, description="Error message if rendering failed")
@@ -113,6 +113,14 @@ class MatchUpdate(BaseModel):
     height: Optional[int] = None
     preview_video_filename: Optional[str] = None
     preview_video_480p_filename: Optional[str] = None
+    post_processing_status: Optional[str] = Field(
+        None,
+        description="Background post-processing status: 'queued', 'processing', 'completed', or 'failed'"
+    )
+    post_processing_stage: Optional[str] = Field(
+        None,
+        description="Human-readable description of the current post-processing stage"
+    )
 
 
 class Match(MatchBase):
@@ -128,6 +136,14 @@ class Match(MatchBase):
     rendered_video_filename: Optional[str] = Field(None, description="Filename of the compiled highlights video output")
     preview_video_filename: Optional[str] = Field(None, description="Filename of the 720p scaled-down preview video")
     preview_video_480p_filename: Optional[str] = Field(None, description="Filename of the 480p low-bandwidth preview video")
+    post_processing_status: Optional[str] = Field(
+        None,
+        description="Background post-processing status: 'queued', 'processing', 'completed', or 'failed'"
+    )
+    post_processing_stage: Optional[str] = Field(
+        None,
+        description="Human-readable description of the current post-processing stage"
+    )
     fps: Optional[float] = Field(None, description="Frames per second of the source video")
     duration: Optional[float] = Field(None, description="Duration in seconds of the source video")
     width: Optional[int] = Field(None, description="Width in pixels of the source video")

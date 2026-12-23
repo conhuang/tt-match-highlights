@@ -395,9 +395,20 @@ class TestAudioSyncRegression(unittest.TestCase):
             return mock_res
 
         mock_run.side_effect = side_effect_run
-        mock_proc = MagicMock()
-        mock_proc.wait.return_value = 0
-        mock_popen.return_value = mock_proc
+        def fake_popen(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "ffmpeg" and len(cmd) > 1:
+                out_path = cmd[-1]
+                parent = os.path.dirname(out_path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(out_path, "wb") as f:
+                    f.write(b"fake_segment_bytes")
+            mock_proc = MagicMock()
+            mock_proc.wait.return_value = 0
+            mock_proc.poll.return_value = 0
+            mock_proc.returncode = 0
+            return mock_proc
+        mock_popen.side_effect = fake_popen
 
         match_id = "match_hdr_parity_test"
         render_id = "render_hdr_parity_test"

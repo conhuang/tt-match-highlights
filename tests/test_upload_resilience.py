@@ -180,7 +180,8 @@ class TestUploadResilience(unittest.TestCase):
             {"Error": {"Code": "NoSuchUpload", "Message": "Upload already completed"}},
             "CompleteMultipartUpload",
         )
-        with patch.object(self.test_storage, "complete_multipart_upload", side_effect=nsu_err), \
+        with patch.dict(os.environ, {"USE_DURABLE_WORKER": "false"}), \
+             patch.object(self.test_storage, "complete_multipart_upload", side_effect=nsu_err), \
              patch("app.main.process_post_upload_tasks") as mock_post:
             res = self.client.post(
                 "/api/matches/m_nsu_1/upload/complete",
@@ -195,6 +196,37 @@ class TestUploadResilience(unittest.TestCase):
             updated = self.test_db.get_match("m_nsu_1")
             self.assertEqual(updated["video_filename"], "alice@example.com/m_nsu_1.mp4")
             mock_post.assert_called_once()
+
+    def test_complete_multipart_recovers_on_no_such_upload_enqueues_durable_job(self):
+        self._create_match("m_nsu_durable", owner="alice@example.com")
+        dest = os.path.join(self.tmpdir.name, "uploads", "alice@example.com", "m_nsu_durable.mp4")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as f:
+            f.write(b"assembled-on-s3")
+
+        nsu_err = ClientError(
+            {"Error": {"Code": "NoSuchUpload", "Message": "Upload already completed"}},
+            "CompleteMultipartUpload",
+        )
+        with patch.dict(os.environ, {"USE_DURABLE_WORKER": "true"}), \
+             patch.object(self.test_storage, "complete_multipart_upload", side_effect=nsu_err), \
+             patch("app.main._enqueue_post_upload_if_durable") as mock_enqueue, \
+             patch("app.main.process_post_upload_tasks") as mock_post:
+            res = self.client.post(
+                "/api/matches/m_nsu_durable/upload/complete",
+                json={
+                    "upload_id": "old_uid",
+                    "parts": [{"PartNumber": 1, "ETag": "e1"}],
+                    "original_filename": "raw.mp4",
+                },
+            )
+            self.assertEqual(res.status_code, 200)
+            self.assertTrue(res.json()["idempotent"])
+            updated = self.test_db.get_match("m_nsu_durable")
+            self.assertEqual(updated["video_filename"], "alice@example.com/m_nsu_durable.mp4")
+            self.assertEqual(updated["post_processing_status"], "queued")
+            mock_enqueue.assert_called_once()
+            mock_post.assert_not_called()
 
     def test_complete_multipart_fails_500_on_no_such_upload_when_object_missing(self):
         self._create_match("m_nsu_missing", owner="alice@example.com")
